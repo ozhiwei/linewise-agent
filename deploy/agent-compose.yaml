@@ -1,0 +1,16 @@
+# 探测点（工作站）：目录里放 linewise-agent 可执行文件（linux-amd64 静态编译）、本文件（改名 docker-compose.yaml）和 .env（LINEWISE_TOKEN=<token>）。
+# 看状态：docker exec linewise-agent linewise-agent status -spool /spool（-server 不写默认就是 https://linewise.zhiwei.show）
+# ICMP 用无特权 ping socket（docker 默认 net.ipv4.ping_group_range 放开），不需要 NET_RAW。
+services:
+  linewise-agent:
+    image: alpine:3.22
+    container_name: linewise-agent
+    restart: unless-stopped
+    command: ["/usr/local/bin/linewise-agent", "run", "-server", "https://linewise.zhiwei.show", "-spool", "/spool"]
+    env_file: .env
+    volumes:
+      - ./linewise-agent:/usr/local/bin/linewise-agent:ro
+      - ./spool:/spool
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }

@@ -1,0 +1,94 @@
+//go:build !windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+)
+
+// Linux：探测点装成 systemd 服务 linewise.service（以 root 运行），systemd 用 `linewise-agent service` 启动它。
+
+const unitPath = "/etc/systemd/system/linewise.service"
+
+func elevated() bool { return os.Geteuid() == 0 }
+
+func adminHint() []string {
+	return []string{"要安装服务或在窗口里运行，请先按 0 退出，", "再用 root 运行：sudo " + os.Args[0]}
+}
+
+func serviceState() (installed, running bool) {
+	if _, err := os.Stat(unitPath); err != nil {
+		return false, false
+	}
+	return true, exec.Command("systemctl", "is-active", "--quiet", "linewise").Run() == nil
+}
+
+func systemctl(args ...string) error {
+	var out bytes.Buffer
+	cmd := exec.Command("systemctl", args...)
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("systemctl %s: %v %s", strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+	}
+	return nil
+}
+
+func installService() error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return errors.New("这台机器没有 systemd（找不到 systemctl），装不了服务；可以选“直接运行”")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	unit := fmt.Sprintf(`[Unit]
+Description=Linewise 探测点（配置、缓冲、日志在 %s）
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=%s service
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+`, dataDir(), exe)
+	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+		return fmt.Errorf("写服务文件失败: %w", err)
+	}
+	if err := systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	if err := systemctl("enable", "--now", "linewise"); err != nil {
+		return fmt.Errorf("服务装好了但启动失败: %w", err)
+	}
+	return nil
+}
+
+func uninstallService() error {
+	systemctl("disable", "--now", "linewise") // 停不下来也继续删
+	if err := os.Remove(unitPath); err != nil {
+		return err
+	}
+	return systemctl("daemon-reload")
+}
+
+func restartService() error { return systemctl("restart", "linewise") }
+
+func stopService() error { return systemctl("stop", "linewise") }
+
+// runService 由 systemd 启动（linewise-agent service），不要手动运行；出错退出后 systemd 1 分钟后重启它。
+func runService() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return serviceAgent(ctx)
+}
