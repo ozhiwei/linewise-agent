@@ -87,7 +87,7 @@ func (a *agent) traceLoop(ctx context.Context) {
 func (a *agent) traceOne(ctx context.Context, host string, retestAfter time.Duration) {
 	r, err := a.Trace(ctx, host)
 	if err != nil {
-		slog.Debug("线路追踪失败", "host", host, "err", err)
+		slog.Debug(Tr("线路追踪失败", "route trace failed"), "host", host, "err", err)
 		return
 	}
 	st := a.traceSt[host]
@@ -126,7 +126,7 @@ func (a *agent) traceOne(ctx context.Context, host string, retestAfter time.Dura
 		writeAtomic(a.traceStateFile(), b)
 	}
 	if err := writeGz(filepath.Join(a.traceDir(), fmt.Sprintf("%d-%d.json.gz", time.Now().Unix(), time.Now().UnixNano())), []wire.Trace{rep}); err != nil {
-		slog.Error("写线路缓冲失败", "err", err)
+		slog.Error(Tr("写线路缓冲失败", "failed to write route trace spool"), "err", err)
 	}
 }
 

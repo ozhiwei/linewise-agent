@@ -100,19 +100,19 @@ func (p *panel) draw() {
 	}
 	now := time.Now()
 	lines := []string{
-		fmt.Sprintf("Linewise 探测点   已运行 %s   %s", now.Sub(p.started).Truncate(time.Second), p.stopHint),
-		"测量结果看中心统计页：" + p.server,
+		fmt.Sprintf("%s   %s %s   %s", agent.Tr("Linewise 探测点", "Linewise Agent"), agent.Tr("已运行", "Up"), now.Sub(p.started).Truncate(time.Second), p.stopHint),
+		agent.Tr("测量结果看中心统计页：", "View results on server: ") + p.server,
 		"",
 	}
 	if st, err := agent.ReadStatus(p.spool); err != nil || st.Started.Before(p.started.Add(-time.Second)) {
-		lines = append(lines, "启动中……")
+		lines = append(lines, agent.Tr("启动中……", "Starting..."))
 	} else {
 		txt, _ := st.Report(now)
 		lines = append(lines, strings.Split(strings.TrimRight(txt, "\n"), "\n")...)
 	}
 	p.mu.Lock()
 	if len(p.warns) > 0 {
-		lines = append(lines, "", "最近的警告（全部日志在 "+p.logPath+"）：")
+		lines = append(lines, "", agent.Tr("最近的警告（全部日志在 "+p.logPath+"）：", "Recent warnings (full log in "+p.logPath+"):"))
 		lines = append(lines, p.warns...)
 	}
 	p.mu.Unlock()

@@ -39,28 +39,48 @@ func (c Cadence) IntervalMS() uint32 {
 	return uint32(ms)
 }
 
-// Validate 校验测量节奏是否合法：
+// Validate 校验测量节奏是否合法（默认中文错误）。
+func (c Cadence) Validate() error {
+	return c.ValidateLang(false)
+}
+
+// ValidateLang 按指定语言校验测量节奏是否合法：
 // 1) step > 0 && 3600%step == 0
 // 2) interval 有限且 >= 1（毫秒值不超出 uint32）
 // 3) count >= 1
 // 4) (count-1) * intervalMS < step * 1000（按毫秒整数化判定，与槽位文件一致）
-func (c Cadence) Validate() error {
+func (c Cadence) ValidateLang(en bool) error {
 	if c.Step <= 0 || 3600%c.Step != 0 {
+		if en {
+			return fmt.Errorf("round length must be a positive integer dividing 3600s (got %d)", c.Step)
+		}
 		return fmt.Errorf("轮长必须是正整数且整除 3600 秒（当前 %d）", c.Step)
 	}
 	if math.IsNaN(c.Interval) || math.IsInf(c.Interval, 0) || c.Interval < 1 {
+		if en {
+			return errors.New("packet interval must be a finite number >= 1s")
+		}
 		return errors.New("包间隔必须是不少于 1 秒的有限数值")
 	}
 	msF := math.Round(c.Interval * 1000)
 	if msF > math.MaxUint32 {
+		if en {
+			return errors.New("packet interval is too large")
+		}
 		return errors.New("包间隔过大")
 	}
 	if c.Count < 1 {
+		if en {
+			return fmt.Errorf("packets per round must be a positive integer (got %d)", c.Count)
+		}
 		return fmt.Errorf("每轮包数必须是正整数（当前 %d）", c.Count)
 	}
 	ivMS := int64(uint32(msF))
 	stepMS := int64(c.Step) * 1000
 	if c.Count > 1 && int64(c.Count-1) > (stepMS-1)/ivMS {
+		if en {
+			return fmt.Errorf("(packets per round - 1) × packet interval must be less than round length (got %d × %gs >= %ds)", c.Count, c.Interval, c.Step)
+		}
 		return fmt.Errorf("（每轮包数 - 1）× 包间隔 必须小于轮长（当前 %d 包 × %g 秒 >= %d 秒）", c.Count, c.Interval, c.Step)
 	}
 	return nil

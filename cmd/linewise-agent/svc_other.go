@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"linewise/internal/agent"
 )
 
 // Linux：探测点装成 systemd 服务 linewise.service（以 root 运行），systemd 用 `linewise-agent service` 启动它。
@@ -21,7 +23,10 @@ const unitPath = "/etc/systemd/system/linewise.service"
 func elevated() bool { return os.Geteuid() == 0 }
 
 func adminHint() []string {
-	return []string{"要安装服务或在窗口里运行，请先按 0 退出，", "再用 root 运行：sudo " + os.Args[0]}
+	if agent.IsEnglish() {
+		return []string{"To install the service or run in foreground, press q/Esc to exit", "and run as root: sudo " + os.Args[0]}
+	}
+	return []string{"要安装服务或在窗口里运行，请先退出，", "再用 root 运行：sudo " + os.Args[0]}
 }
 
 func serviceState() (installed, running bool) {
@@ -43,14 +48,15 @@ func systemctl(args ...string) error {
 
 func installService() error {
 	if _, err := exec.LookPath("systemctl"); err != nil {
-		return errors.New("这台机器没有 systemd（找不到 systemctl），装不了服务；可以选“直接运行”")
+		return errors.New(agent.Tr("这台机器没有 systemd（找不到 systemctl），装不了服务；可以选“直接运行”", `systemd not found (no systemctl); cannot install service — use "Run in foreground" instead`))
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
+	desc := agent.Tr("Linewise 探测点（配置、缓冲、日志在 "+dataDir()+"）", "Linewise Agent (config, spool, logs in "+dataDir()+")")
 	unit := fmt.Sprintf(`[Unit]
-Description=Linewise 探测点（配置、缓冲、日志在 %s）
+Description=%s
 Wants=network-online.target
 After=network-online.target
 
@@ -61,15 +67,15 @@ RestartSec=60
 
 [Install]
 WantedBy=multi-user.target
-`, dataDir(), exe)
+`, desc, exe)
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
-		return fmt.Errorf("写服务文件失败: %w", err)
+		return fmt.Errorf("%s: %w", agent.Tr("写服务文件失败", "failed to write unit file"), err)
 	}
 	if err := systemctl("daemon-reload"); err != nil {
 		return err
 	}
 	if err := systemctl("enable", "--now", "linewise"); err != nil {
-		return fmt.Errorf("服务装好了但启动失败: %w", err)
+		return fmt.Errorf("%s: %w", agent.Tr("服务装好了但启动失败", "service installed but failed to start"), err)
 	}
 	return nil
 }

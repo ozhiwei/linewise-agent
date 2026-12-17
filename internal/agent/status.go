@@ -57,7 +57,7 @@ func (a *agent) saveStatus() {
 	b, _ := json.MarshalIndent(a.st, "", "  ")
 	a.mu.Unlock()
 	if err := writeAtomic(filepath.Join(a.Spool, statusFile), b); err != nil {
-		slog.Warn("写状态文件失败", "err", err)
+		slog.Warn(Tr("写状态文件失败", "failed to write status file"), "err", err)
 	}
 }
 
@@ -66,6 +66,12 @@ func (a *agent) logStatus() {
 	a.mu.Lock()
 	s := a.st
 	a.mu.Unlock()
+	if IsEnglish() {
+		slog.Info("status", "targets", s.targets(), "last_round", clock(s.LastRound),
+			"measured", s.Measured, "sent", s.Sent, "unsent", s.Unsent(), "dropped", s.Dropped, "failure_rate", FailRate(s.Dropped, s.Measured),
+			"pending_mins", s.Pending, "last_push", clock(s.LastPush))
+		return
+	}
 	slog.Info("状态", "目标", s.targets(), "最近一轮", clock(s.LastRound),
 		"本次启动测了", s.Measured, "已上报", s.Sent, "待上报", s.Unsent(), "丢弃", s.Dropped, "失败率", FailRate(s.Dropped, s.Measured),
 		"缓冲待上报分钟", s.Pending, "上次上报", clock(s.LastPush))
@@ -83,17 +89,35 @@ func ReadStatus(spool string) (Status, error) {
 
 // Report 把状态翻译成给人看的几行字；ok = 探测点在运行、在测、推送正常。
 func (s Status) Report(now time.Time) (text string, ok bool) {
+	en := IsEnglish()
 	var b strings.Builder
 	ok = true
 	bad := func(format string, a ...any) { ok = false; fmt.Fprintf(&b, "  ⚠ "+format+"\n", a...) }
-	ago := func(t time.Time) string { return now.Sub(t).Round(time.Second).String() + "前" }
+	ago := func(t time.Time) string {
+		if en {
+			return now.Sub(t).Round(time.Second).String() + " ago"
+		}
+		return now.Sub(t).Round(time.Second).String() + "前"
+	}
 	if now.Sub(s.Updated) > 2*time.Minute {
-		fmt.Fprintf(&b, "探测点：没有在运行（状态最后更新于 %s，%s）\n", s.Updated.Format("01-02 15:04"), ago(s.Updated))
+		if en {
+			fmt.Fprintf(&b, "Agent: not running (last updated %s, %s)\n", s.Updated.Format("01-02 15:04"), ago(s.Updated))
+		} else {
+			fmt.Fprintf(&b, "探测点：没有在运行（状态最后更新于 %s，%s）\n", s.Updated.Format("01-02 15:04"), ago(s.Updated))
+		}
 		ok = false
 	} else {
-		fmt.Fprintf(&b, "探测点：在运行（%s 启动）\n", s.Started.Format("01-02 15:04"))
+		if en {
+			fmt.Fprintf(&b, "Agent: running (started %s)\n", s.Started.Format("01-02 15:04"))
+		} else {
+			fmt.Fprintf(&b, "探测点：在运行（%s 启动）\n", s.Started.Format("01-02 15:04"))
+		}
 	}
-	fmt.Fprintf(&b, "测量：目标 %s，最近一轮 %s\n", s.targets(), clock(s.LastRound))
+	if en {
+		fmt.Fprintf(&b, "Probing: %s, last round %s\n", s.targets(), clock(s.LastRound))
+	} else {
+		fmt.Fprintf(&b, "测量：目标 %s，最近一轮 %s\n", s.targets(), clock(s.LastRound))
+	}
 	total := 0
 	for _, n := range s.Targets {
 		total += n
@@ -106,19 +130,30 @@ func (s Status) Report(now time.Time) (text string, ok bool) {
 	}
 	switch {
 	case total == 0:
-		bad("目标列表为空：还没从中心拉到目标，检查中心地址和 token")
+		bad("%s", Tr("目标列表为空：还没从中心拉到目标，检查中心地址和 token", "target list is empty: could not fetch targets from server; check server URL and token"))
 	case s.LastRound.IsZero() && now.Sub(s.Started) < stale:
-		b.WriteString("  刚启动，等第一轮测完\n")
+		b.WriteString(Tr("  刚启动，等第一轮测完\n", "  Just started; waiting for the first round to finish\n"))
 	case now.Sub(s.LastRound) > stale:
-		bad("超过 %d 分钟没有测完一轮", int(stale/time.Minute))
+		if en {
+			bad("no round completed in over %d minutes", int(stale/time.Minute))
+		} else {
+			bad("超过 %d 分钟没有测完一轮", int(stale/time.Minute))
+		}
 	}
-	fmt.Fprintf(&b, "本次启动：%s\n", s.Rounds(func(s string) string { return s }))
-	fmt.Fprintf(&b, "上报：上次成功 %s\n", clock(s.LastPush))
+	if en {
+		fmt.Fprintf(&b, "Since start: %s\n", s.Rounds(func(s string) string { return s }))
+		fmt.Fprintf(&b, "Upload: last succeeded %s\n", clock(s.LastPush))
+	} else {
+		fmt.Fprintf(&b, "本次启动：%s\n", s.Rounds(func(s string) string { return s }))
+		fmt.Fprintf(&b, "上报：上次成功 %s\n", clock(s.LastPush))
+	}
 	if s.PushErr != "" {
-		bad("最近一次推送失败：%s", s.PushErr)
+		bad("%s%s", Tr("最近一次推送失败：", "last upload failed: "), s.PushErr)
 	}
 	if s.Pending == 0 {
-		b.WriteString("本地缓存：没有待上报的数据\n")
+		b.WriteString(Tr("本地缓存：没有待上报的数据\n", "Local spool: no pending data\n"))
+	} else if en {
+		fmt.Fprintf(&b, "Local spool: %d min of data pending (oldest %s); will auto-retry when server is reachable (kept up to %d days)\n", s.Pending, s.Oldest.Format("01-02 15:04"), int(keep.Hours()/24))
 	} else {
 		fmt.Fprintf(&b, "本地缓存：%d 分钟的数据待上报（最早 %s），中心恢复后自动补传，最多存 %d 天\n", s.Pending, s.Oldest.Format("01-02 15:04"), int(keep.Hours()/24))
 	}
@@ -127,19 +162,23 @@ func (s Status) Report(now time.Time) (text string, ok bool) {
 
 func (s Status) targets() string {
 	if len(s.Targets) == 0 {
-		return "无"
+		return Tr("无", "none")
 	}
 	var ks []string
 	for k, n := range s.Targets {
-		ks = append(ks, fmt.Sprintf("%s %d 个", k, n))
+		if IsEnglish() {
+			ks = append(ks, fmt.Sprintf("%d %s", n, k))
+		} else {
+			ks = append(ks, fmt.Sprintf("%s %d 个", k, n))
+		}
 	}
 	sort.Strings(ks)
-	return strings.Join(ks, "、")
+	return strings.Join(ks, Tr("、", ", "))
 }
 
 func clock(t time.Time) string {
 	if t.IsZero() {
-		return "还没有"
+		return Tr("还没有", "none yet")
 	}
 	return t.Format("01-02 15:04:05")
 }
@@ -163,11 +202,15 @@ func (s Status) Unsent() int64 { return s.Measured - s.Sent - s.Dropped }
 // Rounds 是“本次启动以来”的一行：测了几轮、已上报、待上报、丢弃、失败率；有丢弃时丢弃数和失败率用 mark 标出（菜单标红）。
 func (s Status) Rounds(mark func(string) string) string {
 	if s.Measured == 0 {
-		return "还没测完一轮"
+		return Tr("还没测完一轮", "no rounds completed yet")
 	}
 	dropped, rate := thousands(s.Dropped), FailRate(s.Dropped, s.Measured)
 	if s.Dropped > 0 {
 		dropped, rate = mark(dropped), mark(rate)
+	}
+	if IsEnglish() {
+		return fmt.Sprintf("%s measured: %s reported, %s pending, %s dropped (failure rate %s)",
+			thousands(s.Measured), thousands(s.Sent), thousands(s.Unsent()), dropped, rate)
 	}
 	return fmt.Sprintf("测了 %s 轮：已上报 %s，待上报 %s，丢弃 %s（失败率 %s）",
 		thousands(s.Measured), thousands(s.Sent), thousands(s.Unsent()), dropped, rate)

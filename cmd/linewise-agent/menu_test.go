@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"linewise/internal/agent"
 )
 
 // labels 按显示顺序列出菜单项的名字，编号就是位置（从 1 开始）。
@@ -15,24 +17,35 @@ func labels(s menuState) string {
 }
 
 func TestMenuItems(t *testing.T) {
+	agent.SetLang("zh")
 	cases := []struct {
 		name string
 		s    menuState
 		want string
 	}{
-		{"未安装、token 通过", menuState{admin: true, token: tokenOK}, "安装服务、显示状态、直接运行、更换 token、退出"},
-		{"在运行：重启、停止、卸载，不给直接运行", menuState{admin: true, installed: true, running: true, token: tokenOK}, "重启服务、停止服务、卸载服务、显示状态、更换 token、退出"},
-		{"已停止：启动、卸载", menuState{admin: true, installed: true, token: tokenOK}, "启动服务、卸载服务、显示状态、直接运行、更换 token、退出"},
-		{"没有管理员权限", menuState{installed: true, running: true, token: tokenOK}, "显示状态、更换 token、退出"},
-		{"token 失效：不能安装、不能直接运行，卸载停止照常", menuState{admin: true, installed: true, running: true, token: tokenRejected}, "重启服务、停止服务、卸载服务、显示状态、更换 token、退出"},
-		{"连不上中心、未安装", menuState{admin: true, token: tokenUnreachable}, "显示状态、更换 token、退出"},
-		{"还没有 token", menuState{admin: true, token: tokenMissing}, "显示状态、更换 token、退出"},
-		{"没权限读配置", menuState{installed: true, running: true, token: tokenUnreadable}, "显示状态、更换 token、退出"},
+		{"未安装、token 通过", menuState{admin: true, token: tokenOK}, "安装服务、显示状态、直接运行、更换 token、语言 / Language、退出"},
+		{"在运行：重启、停止、卸载，不给直接运行", menuState{admin: true, installed: true, running: true, token: tokenOK}, "重启服务、停止服务、卸载服务、显示状态、更换 token、语言 / Language、退出"},
+		{"已停止：启动、卸载", menuState{admin: true, installed: true, token: tokenOK}, "启动服务、卸载服务、显示状态、直接运行、更换 token、语言 / Language、退出"},
+		{"没有管理员权限", menuState{installed: true, running: true, token: tokenOK}, "显示状态、更换 token、语言 / Language、退出"},
+		{"token 失效：不能安装、不能直接运行，卸载停止照常", menuState{admin: true, installed: true, running: true, token: tokenRejected}, "重启服务、停止服务、卸载服务、显示状态、更换 token、语言 / Language、退出"},
+		{"连不上中心、未安装", menuState{admin: true, token: tokenUnreachable}, "显示状态、更换 token、语言 / Language、退出"},
+		{"还没有 token", menuState{admin: true, token: tokenMissing}, "显示状态、更换 token、语言 / Language、退出"},
+		{"没权限读配置", menuState{installed: true, running: true, token: tokenUnreadable}, "显示状态、更换 token、语言 / Language、退出"},
 	}
 	for _, c := range cases {
 		if got := labels(c.s); got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.name, got, c.want)
 		}
+	}
+}
+
+func TestMenuItemsEnglish(t *testing.T) {
+	defer agent.SetLang("zh")
+	agent.SetLang("en")
+	got := labels(menuState{admin: true, token: tokenOK})
+	want := "Install service、Show status、Run in foreground、Change token、语言 / Language、Quit"
+	if got != want {
+		t.Fatalf("en menu:\n got %s\nwant %s", got, want)
 	}
 }
 

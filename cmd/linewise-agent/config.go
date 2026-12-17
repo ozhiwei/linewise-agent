@@ -11,7 +11,8 @@ import (
 type config struct {
 	Server   string `json:"server"`
 	Token    string `json:"token"`
-	LogLevel string `json:"log_level"` // debug、info、warn、error
+	LogLevel string `json:"log_level"`      // debug、info、warn、error
+	Lang     string `json:"lang,omitempty"` // zh / en，空 = 跟随系统语言
 }
 
 func configPath() string { return filepath.Join(dataDir(), "linewise.json") }

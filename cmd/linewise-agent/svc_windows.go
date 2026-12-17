@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"linewise/internal/agent"
 )
 
 // Windows：探测点装成系统服务 linewise（显示名“Linewise 探测点”），服务管理器用 `linewise-agent service` 启动它。
@@ -20,7 +22,10 @@ const svcName = "linewise"
 func elevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
 
 func adminHint() []string {
-	return []string{"要安装服务或在窗口里运行，请先按 0 退出，", "再右键 linewise-agent.exe →“以管理员身份运行”。"}
+	if agent.IsEnglish() {
+		return []string{"To install the service or run in foreground, press q/Esc to exit,", `then right-click linewise-agent.exe → "Run as administrator".`}
+	}
+	return []string{"要安装服务或在窗口里运行，请先退出，", "再右键 linewise-agent.exe →“以管理员身份运行”。"}
 }
 
 // serviceState 不需要管理员权限也能查。
@@ -51,7 +56,7 @@ func openService() (s *mgr.Service, close func(), err error) {
 	}
 	if s, err = m.OpenService(svcName); err != nil {
 		m.Disconnect()
-		return nil, nil, fmt.Errorf("服务没有安装: %w", err)
+		return nil, nil, fmt.Errorf("%s: %w", agent.Tr("服务没有安装", "service is not installed"), err)
 	}
 	return s, func() { s.Close(); m.Disconnect() }, nil
 }
@@ -67,18 +72,18 @@ func installService() error {
 		return err
 	}
 	s, err := m.CreateService(svcName, exe, mgr.Config{
-		DisplayName: "Linewise 探测点",
-		Description: "测量到各 VPS 的丢包和延迟并上报中心。配置、缓冲、日志在 " + dataDir(),
+		DisplayName: agent.Tr("Linewise 探测点", "Linewise Agent"),
+		Description: agent.Tr("测量到各 VPS 的丢包和延迟并上报中心。配置、缓冲、日志在 "+dataDir(), "Measures packet loss and latency to VPS targets and reports to Linewise server. Data in "+dataDir()),
 		StartType:   mgr.StartAutomatic,
 	}, "service")
 	if err != nil {
-		return fmt.Errorf("安装服务失败: %w", err)
+		return fmt.Errorf("%s: %w", agent.Tr("安装服务失败", "failed to install service"), err)
 	}
 	defer s.Close()
 	s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: time.Minute}}, 24*3600) // 出错退出 1 分钟后自动重启
 	s.SetRecoveryActionsOnNonCrashFailures(true)
 	if err := s.Start(); err != nil {
-		return fmt.Errorf("服务装好了但启动失败: %w", err)
+		return fmt.Errorf("%s: %w", agent.Tr("服务装好了但启动失败", "service installed but failed to start"), err)
 	}
 	return nil
 }
@@ -126,7 +131,7 @@ func stopAndWait(s *mgr.Service) error {
 	}
 	if st.State != svc.StopPending {
 		if _, err := s.Control(svc.Stop); err != nil {
-			return fmt.Errorf("停止服务失败: %w", err)
+			return fmt.Errorf("%s: %w", agent.Tr("停止服务失败", "failed to stop service"), err)
 		}
 	}
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
@@ -134,7 +139,7 @@ func stopAndWait(s *mgr.Service) error {
 			return err
 		}
 	}
-	return errors.New("服务 30 秒内没有停下来")
+	return errors.New(agent.Tr("服务 30 秒内没有停下来", "service did not stop within 30 seconds"))
 }
 
 // runService 由服务管理器启动（linewise-agent service），不要手动运行。
@@ -161,11 +166,11 @@ func (handler) Execute(_ []string, r <-chan svc.ChangeRequest, st chan<- svc.Sta
 				st <- svc.Status{State: svc.StopPending}
 				cancel()
 				<-done
-				slog.Info("探测点停止")
+				slog.Info(agent.Tr("探测点停止", "agent stopped"))
 				return false, 0
 			}
 		case err := <-done:
-			slog.Error("探测点退出", "err", err)
+			slog.Error(agent.Tr("探测点退出", "agent exited"), "err", err)
 			return true, 1 // 非 0 退出码让服务管理器按恢复设置重启
 		}
 	}

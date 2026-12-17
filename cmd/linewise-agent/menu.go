@@ -52,6 +52,7 @@ const (
 	actStatus
 	actRunHere
 	actToken
+	actLang
 	actQuit
 )
 
@@ -70,15 +71,20 @@ func menuItems(s menuState) []menuItem {
 		}
 	}
 	svc := s.admin && s.installed
-	add(s.admin && !s.installed && s.token == tokenOK, actInstall, "安装服务", "开机自动运行，不用登录")
-	add(svc && !s.running, actStart, "启动服务", "")
-	add(svc && s.running, actRestart, "重启服务", "")
-	add(svc && s.running, actStop, "停止服务", "")
-	add(svc, actUninstall, "卸载服务", "")
-	add(true, actStatus, "显示状态", "")
-	add(s.admin && s.token == tokenOK && !s.running, actRunHere, "直接运行", "在这个窗口里运行，按 Ctrl+C 回到菜单")
-	add(true, actToken, "更换 token", "")
-	add(true, actQuit, "退出", "")
+	add(s.admin && !s.installed && s.token == tokenOK, actInstall,
+		agent.Tr("安装服务", "Install service"),
+		agent.Tr("开机自动运行，不用登录", "Start automatically at boot"))
+	add(svc && !s.running, actStart, agent.Tr("启动服务", "Start service"), "")
+	add(svc && s.running, actRestart, agent.Tr("重启服务", "Restart service"), "")
+	add(svc && s.running, actStop, agent.Tr("停止服务", "Stop service"), "")
+	add(svc, actUninstall, agent.Tr("卸载服务", "Uninstall service"), "")
+	add(true, actStatus, agent.Tr("显示状态", "Show status"), "")
+	add(s.admin && s.token == tokenOK && !s.running, actRunHere,
+		agent.Tr("直接运行", "Run in foreground"),
+		agent.Tr("在这个窗口里运行，按 Ctrl+C 回到菜单", "Run in this window, Ctrl+C returns to menu"))
+	add(true, actToken, agent.Tr("更换 token", "Change token"), "")
+	add(true, actLang, "语言 / Language", agent.Tr("当前：中文（切到 English）", "Current: English (switch to 中文)"))
+	add(true, actQuit, agent.Tr("退出", "Quit"), "")
 	return items
 }
 
@@ -114,7 +120,13 @@ func width(s string) int {
 
 func pad(s string, w int) string { return s + strings.Repeat(" ", max(w-width(s), 1)) }
 
-func kv(k, v string) { fmt.Println("  " + pad(k, 10) + v) }
+func kv(k, v string) {
+	w := 10
+	if agent.IsEnglish() {
+		w = 13
+	}
+	fmt.Println("  " + pad(k, w) + v)
+}
 
 // ---- 菜单 ----
 
@@ -130,11 +142,12 @@ type menu struct {
 	lineMode bool
 }
 
-// runMenu：linewise-agent [-token token] | linewise-agent -version。
+// runMenu：linewise-agent [-token token] [-lang zh|en] | linewise-agent -version。
 func runMenu(args []string) error {
 	fs := flag.NewFlagSet("linewise", flag.ContinueOnError)
-	tok := fs.String("token", "", "探测点 token（不写就用保存过的，或者在菜单里填）")
-	ver := fs.Bool("version", false, "只输出版本号")
+	tok := fs.String("token", "", agent.Tr("探测点 token（不写就用保存过的，或者在菜单里填）", "agent token (optional; defaults to saved token or prompts in menu)"))
+	lang := fs.String("lang", "", agent.Tr("界面语言：zh 或 en（默认跟随配置/系统）", "display language: zh or en (default: config/OS)"))
+	ver := fs.Bool("version", false, agent.Tr("只输出版本号", "print version and exit"))
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return errUsage
 	}
@@ -142,17 +155,37 @@ func runMenu(args []string) error {
 		fmt.Println(version.Version)
 		return nil
 	}
+	initLang(*lang)
 	useColor = enableVT()
-	if useColor {
-		fmt.Print("\x1b]0;Linewise 探测点\x07") // 窗口标题
-	}
+	setWindowTitle()
 	m := &menu{in: bufio.NewReader(os.Stdin), lineMode: !term.IsTerminal(int(os.Stdin.Fd()))}
 	if err := m.run(*tok); err != nil {
-		fmt.Println("\n" + red("出错了：") + err.Error())
-		m.ask("\n按回车键关闭窗口")
+		fmt.Println("\n" + red(agent.Tr("出错了：", "Error: ")) + err.Error())
+		m.ask("\n" + agent.Tr("按回车键关闭窗口", "Press Enter to close"))
 		os.Exit(1)
 	}
 	return nil
+}
+
+func setWindowTitle() {
+	if useColor {
+		fmt.Printf("\x1b]0;%s\x07", agent.Tr("Linewise 探测点", "Linewise Agent"))
+	}
+}
+
+func (m *menu) toggleLang() {
+	next := "en"
+	if agent.IsEnglish() {
+		next = "zh"
+	}
+	agent.SetLang(next)
+	setWindowTitle()
+	m.cfg.Lang = next
+	if err := saveConfig(m.cfg); err != nil {
+		m.flash = yellow(agent.Tr("语言已切换，但写入配置失败：", "Language switched, but failed to save config: ")) + err.Error()
+	} else {
+		m.flash = green(agent.Tr("✓ 已切换为中文", "✓ Switched to English"))
+	}
 }
 
 func (m *menu) ask(prompt string) string {
@@ -167,6 +200,9 @@ func (m *menu) ask(prompt string) string {
 func (m *menu) run(flagToken string) error {
 	cfg, err := loadConfig()
 	if err != nil && !os.IsPermission(err) {
+		if agent.IsEnglish() {
+			return fmt.Errorf("config %s is invalid; fix or delete it and retry: %w", configPath(), err)
+		}
 		return fmt.Errorf("配置 %s 格式不对，修好或删掉它再运行: %w", configPath(), err)
 	}
 	m.cfg = cfg
@@ -213,59 +249,76 @@ func (m *menu) useToken(t string) {
 	}
 	if saved, _ := loadConfig(); saved.Token != t {
 		if err := saveConfig(m.cfg); err != nil {
-			m.flash = red("token 验证通过但保存失败：") + err.Error()
+			m.flash = red(agent.Tr("token 验证通过但保存失败：", "token verified, but failed to save: ")) + err.Error()
 		}
 	}
 }
 
 func (m *menu) header() {
 	fmt.Print("\x1b[H\x1b[2J") // 清屏
-	fmt.Println(bold("Linewise 探测点") + " " + dim(version.Version))
-	fmt.Println("每分钟测量到真实目标 IP 的网络延迟和丢包，详情见 " + cyan(homeURL))
+	fmt.Println(bold(agent.Tr("Linewise 探测点", "Linewise Agent")) + " " + dim(version.Version))
+	fmt.Println(agent.Tr("每分钟测量到真实目标 IP 的网络延迟和丢包，详情见 ", "Continuously measures packet loss and latency to VPS targets — ") + cyan(homeURL))
 	fmt.Println()
 }
 
 func claimSteps() {
+	if agent.IsEnglish() {
+		fmt.Println("  1. Open " + cyan(homeURL) + " in your browser")
+		fmt.Println(`  2. Click "Claim free" and copy your token`)
+		fmt.Println("  3. Paste it below and press Enter (right-click pastes on Windows)")
+		return
+	}
 	fmt.Println("  1. 用浏览器打开 " + cyan(homeURL))
 	fmt.Println("  2. 点“领取”，复制页面上的 token")
 	fmt.Println("  3. 粘贴到下面，按回车（在窗口里点右键就是粘贴）")
 }
 
-// enterToken 在终端里输入 token，验证通过才保存；直接按回车放弃，回到菜单。
+// enterToken 在终端里输入 token，验证通过才保存；输入 lang 切换语言；直接按回车放弃，回到菜单。
 func (m *menu) enterToken() {
-	m.header()
-	switch {
-	case m.token == tokenRejected:
-		fmt.Println(red("✗ 中心不认现在的 token（不对或已失效）") + "，请重新领取")
-	case m.cfg.Token == "":
-		fmt.Println(bold("还没有 token"))
-	default:
-		fmt.Println(bold("填写新的 token"))
-	}
-	claimSteps()
-	fmt.Println(dim("  直接按回车不填，回到菜单"))
 	for {
-		fmt.Println()
-		t := m.ask("token：")
-		if t == "" {
-			return
-		}
-		fmt.Println("验证中……")
-		old := m.cfg.Token
-		m.useToken(t)
-		switch m.token {
-		case tokenOK:
-			fmt.Printf(green("✓ 验证通过，中心给了 %d 个目标，已保存")+"\n", m.targets)
-			if old != "" && old != t {
-				m.applyToService()
-			}
-			time.Sleep(time.Second)
-			return
-		case tokenRejected:
-			fmt.Println(red("✗ 中心不认这个 token（不对或已失效），请重新粘贴"))
+		m.header()
+		switch {
+		case m.token == tokenRejected:
+			fmt.Println(red(agent.Tr("✗ 中心不认现在的 token（不对或已失效）", "✗ Server rejected current token (invalid or expired)")) + agent.Tr("，请重新领取", "; please claim a new one"))
+		case m.cfg.Token == "":
+			fmt.Println(bold(agent.Tr("还没有 token", "No token yet")))
 		default:
-			fmt.Println(yellow("连不上中心：") + m.tokErr.Error())
-			fmt.Println("检查网络后再粘贴一次，或直接按回车先回到菜单")
+			fmt.Println(bold(agent.Tr("填写新的 token", "Enter a new token")))
+		}
+		claimSteps()
+		fmt.Println(dim(agent.Tr("  直接按回车不填，回到菜单", "  Press Enter with nothing to go to the menu")))
+		fmt.Println(dim("  输入 lang 切换语言 / Type lang to switch language"))
+		for {
+			fmt.Println()
+			t := m.ask(agent.Tr("token：", "token: "))
+			if t == "" {
+				return
+			}
+			if strings.EqualFold(t, "lang") {
+				m.toggleLang()
+				break // 重画当前引导页
+			}
+			fmt.Println(agent.Tr("验证中……", "Verifying..."))
+			old := m.cfg.Token
+			m.useToken(t)
+			switch m.token {
+			case tokenOK:
+				if agent.IsEnglish() {
+					fmt.Printf(green("✓ Verified (%d targets from server), saved")+"\n", m.targets)
+				} else {
+					fmt.Printf(green("✓ 验证通过，中心给了 %d 个目标，已保存")+"\n", m.targets)
+				}
+				if old != "" && old != t {
+					m.applyToService()
+				}
+				time.Sleep(time.Second)
+				return
+			case tokenRejected:
+				fmt.Println(red(agent.Tr("✗ 中心不认这个 token（不对或已失效），请重新粘贴", "✗ Server rejected this token (invalid or expired); please paste again")))
+			default:
+				fmt.Println(yellow(agent.Tr("连不上中心：", "Cannot reach server: ")) + m.tokErr.Error())
+				fmt.Println(agent.Tr("检查网络后再粘贴一次，或直接按回车先回到菜单", "Check your network and try again, or press Enter for the menu"))
+			}
 		}
 	}
 }
@@ -277,14 +330,14 @@ func (m *menu) applyToService() {
 		return
 	}
 	if !elevated() {
-		fmt.Println(yellow("服务要重启后才用新的 token（需要管理员权限）"))
+		fmt.Println(yellow(agent.Tr("服务要重启后才用新的 token（需要管理员权限）", "Restart the service (requires admin/root) for the new token to take effect")))
 		return
 	}
 	if err := restartService(); err != nil {
-		fmt.Println(red("重启服务失败：") + err.Error())
+		fmt.Println(red(agent.Tr("重启服务失败：", "Failed to restart service: ")) + err.Error())
 		return
 	}
-	fmt.Println(green("✓ 已重启服务，换上新的 token"))
+	fmt.Println(green(agent.Tr("✓ 已重启服务，换上新的 token", "✓ Service restarted with the new token")))
 }
 
 // mainScreen 画状态和菜单，执行一项操作；返回 true 表示退出。
@@ -319,6 +372,9 @@ func (m *menu) mainScreen() bool {
 	case actToken:
 		m.enterToken()
 		return false
+	case actLang:
+		m.toggleLang()
+		return false
 	}
 	m.header()
 	fmt.Println(bold(picked.label))
@@ -337,7 +393,7 @@ func (m *menu) mainScreen() bool {
 		m.status(s)
 	}
 	fmt.Println()
-	m.ask(dim("按回车回到菜单"))
+	m.ask(dim(agent.Tr("按回车回到菜单", "Press Enter to return to menu")))
 	return false
 }
 
@@ -360,7 +416,7 @@ func (m *menu) choose(items []menuItem) (int, bool) {
 		m.lineMode = true // 开不了原始模式就一直用编号
 		return 0, false
 	}
-	choice := m.ask("请输入编号：")
+	choice := m.ask(agent.Tr("请输入编号：", "Enter number: "))
 	if choice == "" {
 		return 0, false // 只刷新
 	}
@@ -368,59 +424,77 @@ func (m *menu) choose(items []menuItem) (int, bool) {
 		m.cursor = n - 1
 		return n - 1, true
 	}
-	m.flash = yellow("没有这个编号：" + choice)
+	m.flash = yellow(agent.Tr("没有这个编号：", "Invalid choice: ") + choice)
 	return 0, false
 }
 
 func (m *menu) drawMain(s menuState, st agent.Status, stErr error, items []menuItem, flash string) {
+	en := agent.IsEnglish()
 	m.header()
-	fmt.Println(bold("状态"))
+	fmt.Println(bold(agent.Tr("状态", "Status")))
 	switch {
 	case !s.installed:
-		kv("服务", yellow("未安装"))
+		kv(agent.Tr("服务", "Service"), yellow(agent.Tr("未安装", "Not installed")))
 	case s.running:
 		started := ""
 		if stErr == nil {
-			started = "（" + st.Started.Format("01-02 15:04") + " 启动）"
+			if en {
+				started = " (started " + st.Started.Format("01-02 15:04") + ")"
+			} else {
+				started = "（" + st.Started.Format("01-02 15:04") + " 启动）"
+			}
 		}
-		kv("服务", green("运行中")+started)
+		kv(agent.Tr("服务", "Service"), green(agent.Tr("运行中", "Running"))+started)
 	default:
-		kv("服务", yellow("已停止"))
+		kv(agent.Tr("服务", "Service"), yellow(agent.Tr("已停止", "Stopped")))
 	}
 	switch m.token {
 	case tokenMissing:
-		kv("token", yellow("还没有")+"，选“更换 token”填写")
+		kv("token", yellow(agent.Tr("还没有", "Not set"))+agent.Tr("，选“更换 token”填写", `, select "Change token" to enter`))
 	case tokenOK:
-		kv("token", green("已验证")+fmt.Sprintf("，中心给了 %d 个目标", m.targets))
+		if en {
+			kv("token", green("Verified")+fmt.Sprintf(", %d targets from server", m.targets))
+		} else {
+			kv("token", green("已验证")+fmt.Sprintf("，中心给了 %d 个目标", m.targets))
+		}
 	case tokenRejected:
-		kv("token", red("✗ 中心不认这个 token")+"（不对或已失效）")
+		kv("token", red(agent.Tr("✗ 中心不认这个 token", "✗ Rejected by server"))+agent.Tr("（不对或已失效）", " (invalid or expired)"))
 	case tokenUnreachable:
-		kv("token", yellow("连不上中心")+"，没法验证："+m.tokErr.Error())
+		kv("token", yellow(agent.Tr("连不上中心", "Server unreachable"))+agent.Tr("，没法验证：", ", cannot verify: ")+m.tokErr.Error())
 	case tokenUnreadable:
-		kv("token", yellow("读不到")+"（配置只有管理员能读）")
+		kv("token", yellow(agent.Tr("读不到", "Unreadable"))+agent.Tr("（配置只有管理员能读）", " (config requires admin/root)"))
 	}
 	if s.installed && stErr == nil {
-		kv("最近一轮", clockOr(st.LastRound))
-		kv("本次启动", st.Rounds(red))
+		kv(agent.Tr("最近一轮", "Last round"), clockOr(st.LastRound))
+		kv(agent.Tr("本次启动", "Since start"), st.Rounds(red))
 		if st.PushErr != "" {
-			kv("上报", red("最近一次推送失败")+"，中心恢复后自动补传")
+			kv(agent.Tr("上报", "Upload"), red(agent.Tr("最近一次推送失败", "Last upload failed"))+agent.Tr("，中心恢复后自动补传", "; will retry automatically"))
 		}
 	}
 	if m.token == tokenRejected {
 		fmt.Println()
-		fmt.Println("  重新领取：用浏览器打开 " + cyan(homeURL) + "，")
-		fmt.Println("  点“领取”，再选“更换 token”填入新的 token。")
+		if en {
+			fmt.Println("  Claim a new token: open " + cyan(homeURL) + ",")
+			fmt.Println(`  click "Claim free", then choose "Change token" to paste it.`)
+		} else {
+			fmt.Println("  重新领取：用浏览器打开 " + cyan(homeURL) + "，")
+			fmt.Println("  点“领取”，再选“更换 token”填入新的 token。")
+		}
 	}
 	if !s.admin {
 		fmt.Println()
-		fmt.Println(yellow("! 没有管理员权限"))
+		fmt.Println(yellow(agent.Tr("! 没有管理员权限", "! Administrator/root privileges required")))
 		for _, l := range adminHint() {
 			fmt.Println("  " + l)
 		}
 	}
 
 	fmt.Println()
-	fmt.Println(bold("操作"))
+	fmt.Println(bold(agent.Tr("操作", "Actions")))
+	colW := 12
+	if en {
+		colW = 20
+	}
 	for i, it := range items {
 		mark, label := " ", it.label
 		if !m.lineMode && i == m.cursor {
@@ -428,7 +502,7 @@ func (m *menu) drawMain(s menuState, st agent.Status, stErr error, items []menuI
 		}
 		line := " " + mark + bold(strconv.Itoa(i+1)) + "  " + label
 		if it.note != "" {
-			line = " " + mark + bold(strconv.Itoa(i+1)) + "  " + label + strings.Repeat(" ", max(12-width(it.label), 1)) + dim(it.note)
+			line = " " + mark + bold(strconv.Itoa(i+1)) + "  " + label + strings.Repeat(" ", max(colW-width(it.label), 2)) + dim(it.note)
 		}
 		fmt.Println(line)
 	}
@@ -437,7 +511,7 @@ func (m *menu) drawMain(s menuState, st agent.Status, stErr error, items []menuI
 		fmt.Println(flash)
 	}
 	if !m.lineMode {
-		fmt.Println(dim("↑↓ 选择，回车执行；按数字跳到那一项；Esc 或 q 退出"))
+		fmt.Println(dim(agent.Tr("↑↓ 选择，回车执行；按数字跳到那一项；Esc 或 q 退出", "↑↓ Select, Enter to run; 1-9 to jump; Esc or q to quit")))
 	}
 }
 
@@ -504,12 +578,14 @@ func readKeys() ([]byte, error) {
 
 func clockOr(t time.Time) string {
 	if t.IsZero() {
-		return "还没有"
+		return agent.Tr("还没有", "none yet")
 	}
 	return t.Format("01-02 15:04:05")
 }
 
-func fail(what string, err error) { fmt.Println("  " + red("✗ "+what+"：") + err.Error()) }
+func fail(what string, err error) {
+	fmt.Println("  " + red("✗ "+what+agent.Tr("：", ": ")) + err.Error())
+}
 
 // waitStarted 等 since 之后启动的探测点写出状态（启动时先拉目标再写状态，一般几秒钟），最多 limit。
 func waitStarted(since time.Time, limit time.Duration) (agent.Status, bool) {
@@ -525,12 +601,16 @@ func waitStarted(since time.Time, limit time.Duration) (agent.Status, bool) {
 func reportStarted(since time.Time) {
 	st, ok := waitStarted(since, 15*time.Second)
 	if !ok {
-		fmt.Println("  " + red("✗ 探测点 15 秒内没有启动") + "，原因看日志：" + filepath.Join(dataDir(), "linewise.log"))
+		fmt.Println("  " + red(agent.Tr("✗ 探测点 15 秒内没有启动", "✗ Agent did not start within 15s")) + agent.Tr("，原因看日志：", "; check log: ") + filepath.Join(dataDir(), "linewise.log"))
 		return
 	}
 	n := 0
 	for _, c := range st.Targets {
 		n += c
+	}
+	if agent.IsEnglish() {
+		fmt.Printf("  %s (%d targets); the first round begins at the next minute and takes ~1 min — check \"Show status\" afterward\n", green("✓ Agent started"), n)
+		return
 	}
 	fmt.Printf("  %s，目标 %d 个；第一轮在下一个整分钟开始，约 1 分钟后测完，之后选“显示状态”能看到\n", green("✓ 探测点已启动"), n)
 }
@@ -538,64 +618,69 @@ func reportStarted(since time.Time) {
 func (m *menu) install() {
 	since := time.Now()
 	if err := installService(); err != nil {
-		fail("安装失败", err)
+		fail(agent.Tr("安装失败", "Install failed"), err)
 		return
 	}
-	fmt.Println("  " + green("✓ 已装成系统服务并启动") + "，开机自动运行，不用登录")
+	fmt.Println("  " + green(agent.Tr("✓ 已装成系统服务并启动", "✓ Service installed and started")) + agent.Tr("，开机自动运行，不用登录", "; runs automatically at boot"))
 	reportStarted(since)
 	exe, _ := os.Executable()
 	fmt.Println()
-	fmt.Println("  不要再挪动 " + exe + " 的位置，否则服务会找不到它。")
-	fmt.Println("  配置、缓冲、日志在 " + dataDir())
+	if agent.IsEnglish() {
+		fmt.Println("  Do not move " + exe + " or the service will not find it.")
+		fmt.Println("  Config, spool, and logs are in " + dataDir())
+	} else {
+		fmt.Println("  不要再挪动 " + exe + " 的位置，否则服务会找不到它。")
+		fmt.Println("  配置、缓冲、日志在 " + dataDir())
+	}
 }
 
 func (m *menu) uninstall() {
-	if !strings.EqualFold(m.ask("  卸载后探测点不再测量。确定卸载吗？[y/N]："), "y") {
-		fmt.Println("  没有卸载。")
+	if !strings.EqualFold(m.ask(agent.Tr("  卸载后探测点不再测量。确定卸载吗？[y/N]：", "  Uninstalling stops probing. Confirm uninstall? [y/N]: ")), "y") {
+		fmt.Println(agent.Tr("  没有卸载。", "  Cancelled."))
 		return
 	}
 	if err := uninstallService(); err != nil {
-		fail("卸载失败", err)
+		fail(agent.Tr("卸载失败", "Uninstall failed"), err)
 		return
 	}
-	fmt.Println("  " + green("✓ 服务已卸载"))
-	fmt.Println("  配置、缓冲、日志留在 " + dataDir() + "，不需要可以手动删掉。")
+	fmt.Println("  " + green(agent.Tr("✓ 服务已卸载", "✓ Service uninstalled")))
+	fmt.Println(agent.Tr("  配置、缓冲、日志留在 "+dataDir()+"，不需要可以手动删掉。", "  Config, spool, and logs remain in "+dataDir()+"; delete manually if no longer needed."))
 }
 
 func (m *menu) restart(wasRunning bool) {
 	since := time.Now()
 	if err := restartService(); err != nil {
-		fail("重启失败", err)
+		fail(agent.Tr("重启失败", "Restart failed"), err)
 		return
 	}
 	if wasRunning {
-		fmt.Println("  " + green("✓ 服务已重启"))
+		fmt.Println("  " + green(agent.Tr("✓ 服务已重启", "✓ Service restarted")))
 	} else {
-		fmt.Println("  " + green("✓ 服务已启动"))
+		fmt.Println("  " + green(agent.Tr("✓ 服务已启动", "✓ Service started")))
 	}
 	reportStarted(since)
 }
 
 func (m *menu) stop() {
 	if err := stopService(); err != nil {
-		fail("停止失败", err)
+		fail(agent.Tr("停止失败", "Stop failed"), err)
 		return
 	}
-	fmt.Println("  " + green("✓ 服务已停止"))
-	fmt.Println("  开机后还会自动运行；不想要了就选“卸载服务”。")
+	fmt.Println("  " + green(agent.Tr("✓ 服务已停止", "✓ Service stopped")))
+	fmt.Println(agent.Tr("  开机后还会自动运行；不想要了就选“卸载服务”。", `  It will still start on next boot; choose "Uninstall service" to remove it.`))
 }
 
 func (m *menu) status(s menuState) {
 	switch {
 	case !s.installed:
-		kv("服务", yellow("未安装"))
+		kv(agent.Tr("服务", "Service"), yellow(agent.Tr("未安装", "Not installed")))
 	case s.running:
-		kv("服务", green("运行中"))
+		kv(agent.Tr("服务", "Service"), green(agent.Tr("运行中", "Running")))
 	default:
-		kv("服务", yellow("已停止"))
+		kv(agent.Tr("服务", "Service"), yellow(agent.Tr("已停止", "Stopped")))
 	}
 	if st, err := agent.ReadStatus(spoolDir()); err != nil {
-		kv("探测点", "还没运行过")
+		kv(agent.Tr("探测点", "Agent"), agent.Tr("还没运行过", "Not started yet"))
 	} else {
 		txt, _ := st.Report(time.Now())
 		for _, l := range strings.Split(strings.TrimRight(txt, "\n"), "\n") {
@@ -603,20 +688,20 @@ func (m *menu) status(s menuState) {
 		}
 	}
 	fmt.Println()
-	kv("配置", configPath())
-	kv("日志", dataDir()+string(os.PathSeparator)+"linewise.log")
-	kv("中心", m.cfg.Server)
+	kv(agent.Tr("配置", "Config"), configPath())
+	kv(agent.Tr("日志", "Log"), dataDir()+string(os.PathSeparator)+"linewise.log")
+	kv(agent.Tr("中心", "Server"), m.cfg.Server)
 }
 
 // runHere 在当前窗口直接运行，按 Ctrl+C 回到菜单（服务在运行时菜单不给这一项，免得误操作重复测量）。
 func (m *menu) runHere() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	err := runInteractive(ctx, m.cfg.Server, m.cfg.Token, spoolDir(), m.cfg.LogLevel, "按 Ctrl+C 回到菜单")
+	err := runInteractive(ctx, m.cfg.Server, m.cfg.Token, spoolDir(), m.cfg.LogLevel, agent.Tr("按 Ctrl+C 回到菜单", "Press Ctrl+C to return to menu"))
 	if err != nil && ctx.Err() == nil {
 		m.header()
-		fail("直接运行出错", err)
+		fail(agent.Tr("直接运行出错", "Foreground run failed"), err)
 		fmt.Println()
-		m.ask(dim("按回车回到菜单"))
+		m.ask(dim(agent.Tr("按回车回到菜单", "Press Enter to return to menu")))
 	}
 }

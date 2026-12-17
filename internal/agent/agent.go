@@ -166,6 +166,7 @@ func (a *agent) req(ctx context.Context, method, path string, body io.Reader) (*
 		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+a.Token)
+	r.Header.Set("Accept-Language", Lang())
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Content-Encoding", "gzip")
@@ -176,7 +177,11 @@ func (a *agent) req(ctx context.Context, method, path string, body io.Reader) (*
 		resp.Body.Close()
 		err = fmt.Errorf("%s %s: %s %s", method, path, resp.Status, strings.TrimSpace(string(b)))
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			err = fmt.Errorf("%w（%v）", ErrTokenRejected, err)
+			if IsEnglish() {
+				err = fmt.Errorf("%w (%v)", ErrTokenRejected, err)
+			} else {
+				err = fmt.Errorf("%w（%v）", ErrTokenRejected, err)
+			}
 		}
 		return nil, err
 	}
@@ -184,15 +189,15 @@ func (a *agent) req(ctx context.Context, method, path string, body io.Reader) (*
 }
 
 // ErrTokenRejected：中心明确拒绝了 token（不对或已失效）；连不上中心等其他错误不是它。
-var ErrTokenRejected = errors.New("中心不认这个 token")
+var ErrTokenRejected = errors.New("token rejected by server")
 
 func parseTargetsResp(b []byte) (wire.TargetsResp, error) {
 	var tr wire.TargetsResp
 	if err := json.Unmarshal(b, &tr); err != nil {
 		return wire.TargetsResp{}, err
 	}
-	if err := tr.Cadence.Validate(); err != nil {
-		return wire.TargetsResp{}, fmt.Errorf("测量节奏无效: %w", err)
+	if err := tr.Cadence.ValidateLang(IsEnglish()); err != nil {
+		return wire.TargetsResp{}, fmt.Errorf("%s: %w", Tr("测量节奏无效", "invalid cadence"), err)
 	}
 	return tr, nil
 }
@@ -224,7 +229,7 @@ func (a *agent) refreshTargets(ctx context.Context) {
 	defer cancel()
 	resp, err := a.req(ctx, "GET", "/api/agent/targets", nil)
 	if err != nil {
-		slog.Warn("拉取目标失败，沿用上次的", "targets", len(a.current()), "err", err)
+		slog.Warn(Tr("拉取目标失败，沿用上次的", "failed to fetch targets, keeping previous list"), "targets", len(a.current()), "err", err)
 		return
 	}
 	defer resp.Body.Close()
@@ -234,7 +239,7 @@ func (a *agent) refreshTargets(ctx context.Context) {
 		tr, err = parseTargetsResp(b)
 	}
 	if err != nil {
-		slog.Warn("目标列表格式错误", "err", err)
+		slog.Warn(Tr("目标列表格式错误", "invalid target list format"), "err", err)
 		return
 	}
 	a.setTargets(tr.Cadence, tr.Targets)
@@ -315,10 +320,10 @@ func (a *agent) round(ctx context.Context, kind string, start time.Time, c wire.
 				lost++
 			}
 		}
-		slog.Debug("一轮结果", "kind", kind, "host", h, "lost", lost, "unsent", unsent)
+		slog.Debug(Tr("一轮结果", "round result"), "kind", kind, "host", h, "lost", lost, "unsent", unsent)
 	}
 	if n := len(hosts) - len(rs); n > 0 {
-		slog.Warn("有目标这一轮没有结果（解析失败，-log-level debug 看是哪些）", "kind", kind, "count", n)
+		slog.Warn(Tr("有目标这一轮没有结果（解析失败，-log-level debug 看是哪些）", "some targets had no result this round (DNS failed; use -log-level debug for details)"), "kind", kind, "count", n)
 	}
 	if len(rs) == 0 {
 		return
@@ -332,7 +337,7 @@ func (a *agent) round(ctx context.Context, kind string, start time.Time, c wire.
 		a.mine[name] = int64(len(rs))
 	})
 	if err := writeGz(filepath.Join(a.Spool, name), rs); err != nil {
-		slog.Error("写缓冲失败，这一轮丢弃", "err", err)
+		slog.Error(Tr("写缓冲失败，这一轮丢弃", "failed to write spool, round dropped"), "err", err)
 		a.dropped(name)
 		return
 	}
@@ -374,7 +379,7 @@ func spooled(dir string, drop func(f string)) []string {
 			continue
 		}
 		if time.Since(time.Unix(ts, 0)) > keep {
-			slog.Warn("缓冲太久没推出去，丢弃", "keep", keep, "file", filepath.Base(f))
+			slog.Warn(Tr("缓冲太久没推出去，丢弃", "spool file expired before upload, dropped"), "keep", keep, "file", filepath.Base(f))
 			if drop != nil {
 				drop(f)
 			}
@@ -395,7 +400,7 @@ func (a *agent) sendLoop(ctx context.Context) {
 			if err != nil {
 				if ctx.Err() == nil {
 					a.update(func(s *Status) { s.PushErr = err.Error() })
-					slog.Warn("推送失败，稍后重试", "err", err)
+					slog.Warn(Tr("推送失败，稍后重试", "upload failed, will retry"), "err", err)
 				}
 				break
 			}
@@ -404,7 +409,7 @@ func (a *agent) sendLoop(ctx context.Context) {
 			}
 		}
 		if err := a.sendTraces(ctx); err != nil && ctx.Err() == nil {
-			slog.Warn("推送线路失败，稍后重试", "err", err)
+			slog.Warn(Tr("推送线路失败，稍后重试", "route trace upload failed, will retry"), "err", err)
 		}
 		a.saveStatus()
 		select {
@@ -430,7 +435,7 @@ func (a *agent) sendBatch(ctx context.Context) (int, error) {
 	for _, f := range fs {
 		rs, err := readGz[wire.Round](f)
 		if err != nil {
-			slog.Warn("缓冲文件损坏，丢弃", "file", filepath.Base(f), "err", err)
+			slog.Warn(Tr("缓冲文件损坏，丢弃", "corrupt spool file, dropped"), "file", filepath.Base(f), "err", err)
 			a.dropped(f)
 			os.Remove(f)
 			continue
@@ -452,7 +457,7 @@ func (a *agent) sendBatch(ctx context.Context) (int, error) {
 		}
 		s.LastPush, s.PushErr = time.Now(), ""
 	})
-	slog.Debug("推送成功", "files", len(fs), "rounds", len(all))
+	slog.Debug(Tr("推送成功", "upload succeeded"), "files", len(fs), "rounds", len(all))
 	return len(fs), nil
 }
 
@@ -529,11 +534,11 @@ func Check(ctx context.Context, server, token string) (int, error) {
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, fmt.Errorf("读目标列表失败: %w", err)
+		return 0, fmt.Errorf("%s: %w", Tr("读目标列表失败", "failed to read target list"), err)
 	}
 	tr, err := parseTargetsResp(b)
 	if err != nil {
-		return 0, fmt.Errorf("目标列表格式错误: %w", err)
+		return 0, fmt.Errorf("%s: %w", Tr("目标列表格式错误", "invalid target list"), err)
 	}
 	return len(tr.Targets), nil
 }
