@@ -1,4 +1,4 @@
-// Package probe 按 Smokeping 原 FPing 配置的节奏测一轮：ICMP echo（icmp.go）或 TCP 建连（tcp.go）。
+// Package probe 按各探测点的测量节奏测一轮：ICMP echo（icmp_*.go）或 TCP 建连（tcp.go）。
 package probe
 
 import (
@@ -13,20 +13,36 @@ import (
 )
 
 const (
-	Count    = wire.Pings              // 每轮每个目标的包数
-	Interval = 2800 * time.Millisecond // 同一目标两个包的间隔（原 fping -p 2800）
-	Stagger  = 10 * time.Millisecond   // 不同目标之间的最小间隔（fping 默认），目标多时自动缩小以保证 Interval
-	Timeout  = 2 * time.Second         // 超过算丢失（fping 在 -p ≥ 2s 时的默认值）
+	Stagger = 10 * time.Millisecond // 不同目标之间的最小间隔，目标多时自动缩小以保证包间隔
+	Timeout = 2 * time.Second       // 单包等待上限，超过算丢失（不随包间隔变化）
 )
+
+type clock interface {
+	Now() time.Time
+	SleepUntil(ctx context.Context, t time.Time) bool
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time                                   { return time.Now() }
+func (realClock) SleepUntil(ctx context.Context, t time.Time) bool { return sleepUntil(ctx, t) }
+
+func getClock(c clock) clock {
+	if c != nil {
+		return c
+	}
+	return realClock{}
+}
 
 type target struct {
 	host string
 	ip   netip.Addr
-	rtt  []float64 // 按发送顺序，毫秒，-1 = 丢失
+	rtt  []float64 // 按发送顺序，毫秒，>=0 = 收到，RTTLost(-1) = 丢失，RTTUnsent(-2) = 未发
 }
 
 // resolveAll 解析各 host；解析不了的 host 不参加这一轮（算没有数据，不算丢包）。
-func resolveAll(ctx context.Context, hosts []string) []*target {
+// 所有包槽位先初始化为 wire.RTTUnsent，实际发出时再改为 wire.RTTLost，收到回包后改为实际延迟。
+func resolveAll(ctx context.Context, hosts []string, count int) []*target {
 	var ts []*target
 	for _, h := range hosts {
 		ip, err := resolve(ctx, h)
@@ -34,9 +50,9 @@ func resolveAll(ctx context.Context, hosts []string) []*target {
 			slog.Debug("跳过目标", "err", err)
 			continue
 		}
-		r := make([]float64, Count)
+		r := make([]float64, count)
 		for i := range r {
-			r[i] = -1
+			r[i] = wire.RTTUnsent
 		}
 		ts = append(ts, &target{h, ip, r})
 	}
@@ -57,18 +73,32 @@ func resolve(ctx context.Context, host string) (netip.Addr, error) {
 	return ips[0].Unmap(), nil
 }
 
-// schedule 按时间表调用 fire：第 k 个包发给第 i 个目标的时刻是 start + k×Interval + i×stagger。被取消时返回 false。
-func schedule(ctx context.Context, ts []*target, start time.Time, fire func(t *target, k int)) bool {
-	stagger := min(Stagger, Interval/time.Duration(len(ts)))
-	for k := 0; k < Count; k++ {
+// schedule 按时间表调用 fire：第 k 个包发给第 i 个目标的时刻是 start + k×interval + i×stagger。
+// 到达或超过截止时刻 deadline = start + step 时立刻停止发包（剩余包保持 wire.RTTUnsent），
+// 已发出的包不中断。被 ctx 取消时返回 ok = false。
+func schedule(ctx context.Context, clk clock, ts []*target, start time.Time, c wire.Cadence, fire func(t *target, k int)) (ok bool, sentAny bool, lastSent time.Time) {
+	interval := time.Duration(c.IntervalMS()) * time.Millisecond
+	deadline := start.Add(time.Duration(c.Step) * time.Second)
+	stagger := min(Stagger, interval/time.Duration(len(ts)))
+	for k := 0; k < c.Count; k++ {
 		for i, t := range ts {
-			if !sleepUntil(ctx, start.Add(time.Duration(k)*Interval+time.Duration(i)*stagger)) {
-				return false
+			at := start.Add(time.Duration(k)*interval + time.Duration(i)*stagger)
+			if !at.Before(deadline) || !clk.Now().Before(deadline) {
+				return true, sentAny, lastSent
 			}
+			if !clk.SleepUntil(ctx, at) {
+				return false, sentAny, lastSent
+			}
+			if !clk.Now().Before(deadline) {
+				return true, sentAny, lastSent
+			}
+			t.rtt[k] = wire.RTTLost
 			fire(t, k)
+			sentAny = true
+			lastSent = clk.Now()
 		}
 	}
-	return true
+	return true, sentAny, lastSent
 }
 
 func results(ts []*target) map[string][]float64 {

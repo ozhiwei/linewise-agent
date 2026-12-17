@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"linewise/internal/wire"
 )
 
 // Windows 上用系统 ping 接口 IcmpSendEcho2（ping.exe 用的就是它），ICMP ID 和回包分发都由系统管（ADR-0006）。
@@ -64,14 +66,17 @@ func (p *Pinger) put(r *echoReq) {
 	}
 }
 
-// Round 同 icmp_other.go 的 Round：按时间表发包，返回每个 host 按发送顺序的延迟（毫秒，-1 = 丢失）。
-func (p *Pinger) Round(ctx context.Context, hosts []string, start time.Time) map[string][]float64 {
-	ts := resolveAll(ctx, hosts)
+// Round 同 icmp_other.go 的 Round：按节奏 c 的时间表发包，返回每个 host 按发送顺序的延迟（毫秒，RTTLost = 丢失，RTTUnsent = 未发）。
+func (p *Pinger) Round(ctx context.Context, hosts []string, start time.Time, c wire.Cadence) map[string][]float64 {
+	if c.Validate() != nil {
+		return nil
+	}
+	ts := resolveAll(ctx, hosts, c.Count)
 	if len(ts) == 0 {
 		return nil
 	}
 	var wg sync.WaitGroup
-	ok := schedule(ctx, ts, start, func(t *target, k int) {
+	ok, _, _ := schedule(ctx, realClock{}, ts, start, c, func(t *target, k int) {
 		r, err := p.get()
 		if err != nil {
 			slog.Warn("建不了 ping 请求，这个包算丢失", "err", err)

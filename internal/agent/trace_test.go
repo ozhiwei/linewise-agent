@@ -47,7 +47,7 @@ func TestTraceLoopSpreadsHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.setProbes([]wire.Probe{{Kind: wire.ICMP, Host: "h1"}, {Kind: wire.TCP, Host: "h1"}, {Kind: wire.ICMP, Host: "h2"},
+	a.setTargets(wire.DefaultCadence, []wire.Probe{{Kind: wire.ICMP, Host: "h1"}, {Kind: wire.TCP, Host: "h1"}, {Kind: wire.ICMP, Host: "h2"},
 		{Kind: wire.ICMP, Host: "h3"}, {Kind: wire.ICMP, Host: "h4"}})
 	ctx, cancel := context.WithTimeout(context.Background(), every+every/2-50*time.Millisecond)
 	defer cancel()

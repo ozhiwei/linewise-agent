@@ -1,4 +1,4 @@
-// Package agent 是探测点：每分钟测一轮，结果先写本地缓冲目录，再推送到中心（见 ADR-0004）。
+// Package agent 是探测点：按中心下发的测量节奏测每一轮，结果先写本地缓冲目录，再推送到中心（见 ADR-0004、ADR-0010）。
 package agent
 
 import (
@@ -27,8 +27,8 @@ const (
 	keep       = 7 * 24 * time.Hour // 缓冲最多留多久，防止中心长期不在时占满磁盘
 )
 
-// PingFunc 测一轮：返回每个 host 按发送顺序的延迟（毫秒，-1 = 丢失）。
-type PingFunc func(ctx context.Context, hosts []string, start time.Time) map[string][]float64
+// PingFunc 测一轮：返回每个 host 按发送顺序的延迟（毫秒，RTTLost = 丢失，RTTUnsent = 未发）。
+type PingFunc func(ctx context.Context, hosts []string, start time.Time, c wire.Cadence) map[string][]float64
 
 type Config struct {
 	Server string // 中心地址，如 https://linewise.example.com
@@ -42,13 +42,19 @@ type Config struct {
 
 type agent struct {
 	Config
-	client *http.Client
-	kick   chan struct{}
-	mu     sync.Mutex
-	probes []wire.Probe
-	busy   map[string]bool // 哪些探测方式的一轮还没测完
-	st     Status
-	mine   map[string]int64 // 本次启动写的轮缓冲文件名 → 里面的轮数，推出去或丢弃时据此计数
+	client     *http.Client
+	kick       chan struct{}
+	cadenceCh  chan struct{}
+	mu         sync.Mutex
+	wg         sync.WaitGroup
+	probes     []wire.Probe
+	cadence    wire.Cadence
+	refreshing bool
+	st         Status
+	mine       map[string]int64 // 本次启动写的轮缓冲文件名 → 里面的轮数，推出去或丢弃时据此计数
+
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
 
 	traceSt map[string]*traceState // 只在 traceLoop 里用
 }
@@ -57,8 +63,15 @@ func newAgent(c Config, client *http.Client) (*agent, error) {
 	if err := os.MkdirAll(c.Spool, 0o755); err != nil {
 		return nil, err
 	}
-	a := &agent{Config: c, client: client, kick: make(chan struct{}, 1), busy: map[string]bool{}, mine: map[string]int64{},
-		st: Status{Started: time.Now()}}
+	a := &agent{
+		Config:    c,
+		client:    client,
+		kick:      make(chan struct{}, 1),
+		cadenceCh: make(chan struct{}, 1),
+		cadence:   wire.DefaultCadence,
+		mine:      map[string]int64{},
+		st:        Status{Started: time.Now(), Cadence: wire.DefaultCadence},
+	}
 	a.loadCachedTargets()
 	a.loadTraceState()
 	return a, nil
@@ -69,44 +82,82 @@ func Run(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	return a.run(ctx)
+}
+
+func (a *agent) run(ctx context.Context) error {
 	a.refreshTargets(ctx)
 	a.saveStatus()
-	go a.sendLoop(ctx)
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.sendLoop(ctx)
+	}()
+	defer a.wg.Wait()
 	if a.Trace != nil {
-		go a.traceLoop(ctx)
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.traceLoop(ctx)
+		}()
 	}
+	nowFn := a.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	select {
+	case <-a.cadenceCh:
+	default:
+	}
+	var lastEnd time.Time
 	for {
-		next := time.Now().Truncate(time.Minute).Add(time.Minute)
+		c := a.currentCadence()
+		stepDur := time.Duration(c.Step) * time.Second
+		now := nowFn()
+		next := now.Truncate(stepDur).Add(stepDur)
+		if !lastEnd.IsZero() && next.Before(lastEnd) {
+			next = lastEnd
+			if tr := next.Truncate(stepDur); !tr.Equal(next) {
+				next = tr.Add(stepDur)
+			}
+		}
+		var tm *time.Timer
+		var waitCh <-chan time.Time
+		if a.after != nil {
+			waitCh = a.after(next.Sub(now))
+		} else {
+			tm = time.NewTimer(next.Sub(now))
+			waitCh = tm.C
+		}
 		select {
 		case <-ctx.Done():
+			if tm != nil {
+				tm.Stop()
+			}
 			return nil
-		case <-time.After(time.Until(next)):
+		case <-a.cadenceCh:
+			if tm != nil {
+				tm.Stop()
+			}
+			continue
+		case <-waitCh:
 		}
+		lastEnd = next.Add(stepDur)
 		for kind := range a.Ping {
-			a.startRound(ctx, kind, next)
+			a.startRound(ctx, kind, next, c)
 		}
 		a.logStatus()
-		a.refreshTargets(ctx) // 给下一轮用
+		a.refreshTargetsAsync(ctx) // 给下一轮用；单飞异步，中心慢或不可达时不拖慢短轮长触发
 	}
 }
 
-// startRound 在后台测一轮；同一探测方式的上一轮还没测完就跳过这一轮（不让两轮重叠抢时间表）。
-func (a *agent) startRound(ctx context.Context, kind string, start time.Time) bool {
-	a.mu.Lock()
-	if a.busy[kind] {
-		a.mu.Unlock()
-		slog.Warn("上一轮还没测完，跳过这一轮", "kind", kind, "round", start.Format("15:04"))
-		return false
-	}
-	a.busy[kind] = true
-	a.mu.Unlock()
+// startRound 在后台测一轮；不等待上一轮结束，允许相邻两轮在尾包等待期间重叠。
+func (a *agent) startRound(ctx context.Context, kind string, start time.Time, c wire.Cadence) {
+	a.wg.Add(1)
 	go func() {
-		a.round(ctx, kind, start)
-		a.mu.Lock()
-		a.busy[kind] = false
-		a.mu.Unlock()
+		defer a.wg.Done()
+		a.round(ctx, kind, start, c)
 	}()
-	return true
 }
 
 func (a *agent) req(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
@@ -135,7 +186,39 @@ func (a *agent) req(ctx context.Context, method, path string, body io.Reader) (*
 // ErrTokenRejected：中心明确拒绝了 token（不对或已失效）；连不上中心等其他错误不是它。
 var ErrTokenRejected = errors.New("中心不认这个 token")
 
-// 目标列表从中心拉；拉不到就用上次的（也存在缓冲目录里，探测点重启时中心不在也能照常测）。
+func parseTargetsResp(b []byte) (wire.TargetsResp, error) {
+	var tr wire.TargetsResp
+	if err := json.Unmarshal(b, &tr); err != nil {
+		return wire.TargetsResp{}, err
+	}
+	if err := tr.Cadence.Validate(); err != nil {
+		return wire.TargetsResp{}, fmt.Errorf("测量节奏无效: %w", err)
+	}
+	return tr, nil
+}
+
+// refreshTargetsAsync 在后台单飞刷新目标列表与测量节奏，防止慢中心阻塞短轮长主循环或堆积请求。
+func (a *agent) refreshTargetsAsync(ctx context.Context) {
+	a.mu.Lock()
+	if a.refreshing {
+		a.mu.Unlock()
+		return
+	}
+	a.refreshing = true
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			a.mu.Lock()
+			a.refreshing = false
+			a.mu.Unlock()
+		}()
+		a.refreshTargets(ctx)
+	}()
+}
+
+// 目标列表和测量节奏从中心拉；拉不到就用上次的（也存在缓冲目录里，探测点重启时中心不在也能照常测）。
 func (a *agent) refreshTargets(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -146,28 +229,30 @@ func (a *agent) refreshTargets(ctx context.Context) {
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	var ps []wire.Probe
+	var tr wire.TargetsResp
 	if err == nil {
-		err = json.Unmarshal(b, &ps)
+		tr, err = parseTargetsResp(b)
 	}
 	if err != nil {
 		slog.Warn("目标列表格式错误", "err", err)
 		return
 	}
-	a.setProbes(ps)
+	a.setTargets(tr.Cadence, tr.Targets)
 	writeAtomic(filepath.Join(a.Spool, "targets.json"), b)
 }
 
 func (a *agent) loadCachedTargets() {
 	b, err := os.ReadFile(filepath.Join(a.Spool, "targets.json"))
-	var ps []wire.Probe
-	if err == nil && json.Unmarshal(b, &ps) == nil {
-		a.setProbes(ps)
+	if err != nil {
+		return
+	}
+	if tr, err := parseTargetsResp(b); err == nil {
+		a.setTargets(tr.Cadence, tr.Targets)
 	}
 }
 
-// setProbes 换目标列表，并更新状态里各探测方式的目标数（只算这个探测点会测的方式）。
-func (a *agent) setProbes(ps []wire.Probe) {
+// setTargets 换测量节奏和目标列表，并更新状态里各探测方式的目标数（只算这个探测点会测的方式）。
+func (a *agent) setTargets(c wire.Cadence, ps []wire.Probe) {
 	n := map[string]int{}
 	for kind := range a.Ping {
 		n[kind] = 0
@@ -178,8 +263,15 @@ func (a *agent) setProbes(ps []wire.Probe) {
 		}
 	}
 	a.mu.Lock()
-	a.probes, a.st.Targets = ps, n
+	changed := a.cadence != c
+	a.cadence, a.probes, a.st.Cadence, a.st.Targets = c, ps, c, n
 	a.mu.Unlock()
+	if changed && a.cadenceCh != nil {
+		select {
+		case a.cadenceCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (a *agent) current() []wire.Probe {
@@ -188,7 +280,13 @@ func (a *agent) current() []wire.Probe {
 	return a.probes
 }
 
-func (a *agent) round(ctx context.Context, kind string, start time.Time) {
+func (a *agent) currentCadence() wire.Cadence {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cadence
+}
+
+func (a *agent) round(ctx context.Context, kind string, start time.Time, c wire.Cadence) {
 	var hosts []string
 	for _, p := range a.current() {
 		if p.Kind == kind {
@@ -198,7 +296,7 @@ func (a *agent) round(ctx context.Context, kind string, start time.Time) {
 	if len(hosts) == 0 {
 		return
 	}
-	res := a.Ping[kind](ctx, hosts, start)
+	res := a.Ping[kind](ctx, hosts, start, c)
 	if ctx.Err() != nil {
 		return
 	}
@@ -208,14 +306,16 @@ func (a *agent) round(ctx context.Context, kind string, start time.Time) {
 		if !ok {
 			continue
 		}
-		rs = append(rs, wire.Round{Kind: kind, Host: h, TS: start.Unix(), RTT: r})
-		lost := 0
+		rs = append(rs, wire.Round{Kind: kind, Host: h, TS: start.Unix(), Step: c.Step, Interval: c.Interval, RTT: r})
+		lost, unsent := 0, 0
 		for _, v := range r {
-			if v < 0 {
+			if v == wire.RTTUnsent {
+				unsent++
+			} else if v < 0 {
 				lost++
 			}
 		}
-		slog.Debug("一轮结果", "kind", kind, "host", h, "lost", lost)
+		slog.Debug("一轮结果", "kind", kind, "host", h, "lost", lost, "unsent", unsent)
 	}
 	if n := len(hosts) - len(rs); n > 0 {
 		slog.Warn("有目标这一轮没有结果（解析失败，-log-level debug 看是哪些）", "kind", kind, "count", n)
@@ -427,9 +527,13 @@ func Check(ctx context.Context, server, token string) (int, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	var ps []wire.Probe
-	if err := json.NewDecoder(resp.Body).Decode(&ps); err != nil {
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, fmt.Errorf("读目标列表失败: %w", err)
+	}
+	tr, err := parseTargetsResp(b)
+	if err != nil {
 		return 0, fmt.Errorf("目标列表格式错误: %w", err)
 	}
-	return len(ps), nil
+	return len(tr.Targets), nil
 }

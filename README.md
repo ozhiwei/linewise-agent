@@ -7,6 +7,6 @@ Linewise 的探测点程序：跑在你家里常开的电脑、NAS 或软路由�
 
 自己编译：`go build ./cmd/linewise-agent`
 
-试用、下载和安装步骤见演示首页：<https://linewise.zhiwei.show/>
+领取、下载和安装步骤见演示首页：<https://linewise.zhiwei.show/>
 
 许可：MIT，见 [LICENSE](LICENSE)。

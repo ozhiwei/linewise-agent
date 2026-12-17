@@ -10,13 +10,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"linewise/internal/wire"
 )
 
 // Status 是探测点的运行状态：每轮测完和每次推送后写进缓冲目录的 status.json，`linewise-agent status` 读它。
 type Status struct {
 	Started   time.Time      `json:"started"`
-	Updated   time.Time      `json:"updated"`    // 探测点在运行就至少每 30 秒更新一次
-	Targets   map[string]int `json:"targets"`    // 各探测方式的目标数
+	Updated   time.Time      `json:"updated"` // 探测点在运行就至少每 30 秒更新一次
+	Targets   map[string]int `json:"targets"` // 各探测方式的目标数
+	Cadence   wire.Cadence   `json:"cadence,omitzero"`
 	LastRound time.Time      `json:"last_round"` // 最近一轮的开始时间
 	// 本次启动以来测的轮，按去向分：已上报（中心收下）、丢弃（缓冲放太久或文件损坏），其余待上报（见 Unsent）。
 	// 上次启动留在缓冲里的轮不算在内。
@@ -95,13 +98,19 @@ func (s Status) Report(now time.Time) (text string, ok bool) {
 	for _, n := range s.Targets {
 		total += n
 	}
+	stale := 3 * time.Minute
+	if s.Cadence.Step > 0 {
+		if d := 3 * time.Duration(s.Cadence.Step) * time.Second; d > stale {
+			stale = d
+		}
+	}
 	switch {
 	case total == 0:
 		bad("目标列表为空：还没从中心拉到目标，检查中心地址和 token")
-	case s.LastRound.IsZero() && now.Sub(s.Started) < 3*time.Minute:
-		b.WriteString("  刚启动，等第一轮测完（约 1 分钟）\n")
-	case now.Sub(s.LastRound) > 3*time.Minute:
-		bad("超过 3 分钟没有测完一轮")
+	case s.LastRound.IsZero() && now.Sub(s.Started) < stale:
+		b.WriteString("  刚启动，等第一轮测完\n")
+	case now.Sub(s.LastRound) > stale:
+		bad("超过 %d 分钟没有测完一轮", int(stale/time.Minute))
 	}
 	fmt.Fprintf(&b, "本次启动：%s\n", s.Rounds(func(s string) string { return s }))
 	fmt.Fprintf(&b, "上报：上次成功 %s\n", clock(s.LastPush))

@@ -1,6 +1,11 @@
 package agent
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"linewise/internal/wire"
+)
 
 func TestFailRate(t *testing.T) {
 	for _, c := range []struct {
@@ -41,5 +46,24 @@ func TestThousands(t *testing.T) {
 		if got := thousands(n); got != want {
 			t.Errorf("%d: %s", n, got)
 		}
+	}
+}
+
+func TestReportLongStepThreshold(t *testing.T) {
+	now := time.Now()
+	s := Status{
+		Started:   now.Add(-time.Hour),
+		Updated:   now.Add(-10 * time.Second),
+		Targets:   map[string]int{wire.ICMP: 2},
+		Cadence:   wire.Cadence{Step: 300, Interval: 3, Count: 20},
+		LastRound: now.Add(-6 * time.Minute), // 超过 3 分钟，但小于 3×300s = 15 分钟
+		LastPush:  now.Add(-6 * time.Minute),
+	}
+	if txt, ok := s.Report(now); !ok {
+		t.Fatalf("长轮长 300s 在 6 分钟内不应误报离线:\n%s", txt)
+	}
+	s.LastRound = now.Add(-16 * time.Minute)
+	if txt, ok := s.Report(now); ok {
+		t.Fatalf("超过 15 分钟未测完应告警:\n%s", txt)
 	}
 }

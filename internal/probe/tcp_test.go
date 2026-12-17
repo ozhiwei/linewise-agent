@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"linewise/internal/wire"
 )
 
 func TestConnect(t *testing.T) {
@@ -44,8 +46,8 @@ func TestTCPRound(t *testing.T) {
 	}
 	defer ln.Close()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	r := TCP{Port: port}.Round(context.Background(), []string{"127.0.0.1", "192.0.2.1", "no-such-host.invalid"}, time.Now())
-	if _, ok := r["no-such-host.invalid"]; ok || len(r["127.0.0.1"]) != Count {
+	r := TCP{Port: port}.Round(context.Background(), []string{"127.0.0.1", "192.0.2.1", "no-such-host.invalid"}, time.Now(), wire.DefaultCadence)
+	if _, ok := r["no-such-host.invalid"]; ok || len(r["127.0.0.1"]) != wire.DefaultCount {
 		t.Fatalf("%v", r)
 	}
 	for _, v := range r["127.0.0.1"] {

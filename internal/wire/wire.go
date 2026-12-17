@@ -3,11 +3,68 @@ package wire
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 )
 
-// Pings 是每轮每个目标的包数。
-const Pings = 20
+const (
+	DefaultStep     = 60  // 秒，默认轮长
+	DefaultInterval = 3.0 // 秒，默认包间隔
+	DefaultCount    = 20  // 默认每轮包数
+
+	RTTLost   = -1.0 // 超时或发包失败
+	RTTUnsent = -2.0 // 到下一轮开始时未发出
+)
+
+// Cadence 是单个探测点的测量节奏。
+type Cadence struct {
+	Step     int     `json:"step"`     // 轮长（秒），正整数且整除 3600
+	Interval float64 `json:"interval"` // 包间隔（秒），有限数且 >= 1
+	Count    int     `json:"count"`    // 每轮包数，正整数 >= 1
+}
+
+// DefaultCadence 是探测点的默认测量节奏（60 秒轮长、3 秒包间隔、每轮 20 包）。
+var DefaultCadence = Cadence{Step: DefaultStep, Interval: DefaultInterval, Count: DefaultCount}
+
+// IntervalMS 返回包间隔的毫秒整数值（四舍五入，避免浮点精度毛刺）。
+func (c Cadence) IntervalMS() uint32 {
+	if math.IsNaN(c.Interval) || math.IsInf(c.Interval, 0) || c.Interval <= 0 {
+		return 0
+	}
+	ms := math.Round(c.Interval * 1000)
+	if ms >= float64(math.MaxUint32) {
+		return math.MaxUint32
+	}
+	return uint32(ms)
+}
+
+// Validate 校验测量节奏是否合法：
+// 1) step > 0 && 3600%step == 0
+// 2) interval 有限且 >= 1（毫秒值不超出 uint32）
+// 3) count >= 1
+// 4) (count-1) * intervalMS < step * 1000（按毫秒整数化判定，与槽位文件一致）
+func (c Cadence) Validate() error {
+	if c.Step <= 0 || 3600%c.Step != 0 {
+		return fmt.Errorf("轮长必须是正整数且整除 3600 秒（当前 %d）", c.Step)
+	}
+	if math.IsNaN(c.Interval) || math.IsInf(c.Interval, 0) || c.Interval < 1 {
+		return errors.New("包间隔必须是不少于 1 秒的有限数值")
+	}
+	msF := math.Round(c.Interval * 1000)
+	if msF > math.MaxUint32 {
+		return errors.New("包间隔过大")
+	}
+	if c.Count < 1 {
+		return fmt.Errorf("每轮包数必须是正整数（当前 %d）", c.Count)
+	}
+	ivMS := int64(uint32(msF))
+	stepMS := int64(c.Step) * 1000
+	if c.Count > 1 && int64(c.Count-1) > (stepMS-1)/ivMS {
+		return fmt.Errorf("（每轮包数 - 1）× 包间隔 必须小于轮长（当前 %d 包 × %g 秒 >= %d 秒）", c.Count, c.Interval, c.Step)
+	}
+	return nil
+}
 
 // Kind 是探测方式。
 const (
@@ -15,18 +72,27 @@ const (
 	TCP  = "tcp"
 )
 
-// Probe 是探测点要测的一个对象（GET /api/agent/targets 返回它的数组）：同一个 host 被多个目标引用时只测一次。
+// Probe 是探测点要测的一个对象：同一个 host 被多个目标引用时只测一次。
 type Probe struct {
 	Kind string `json:"kind"`
 	Host string `json:"host"`
 }
 
-// Round 是一轮的结果：TS = 这一分钟的开始（unix 秒），RTT 按发送顺序，单位毫秒，-1 = 丢失。
+// TargetsResp 是 GET /api/agent/targets 的返回：当前探测点的测量节奏和目标列表。
+type TargetsResp struct {
+	Cadence Cadence `json:"cadence"`
+	Targets []Probe `json:"targets"`
+}
+
+// Round 是一轮的结果：TS = 这一轮的开始（unix 秒），Step = 轮长（秒），Interval = 包间隔（秒），
+// RTT 按发送顺序，单位毫秒，>= 0 = 收到延迟，RTTLost(-1) = 丢失，RTTUnsent(-2) = 未发。
 type Round struct {
-	Kind string    `json:"kind"`
-	Host string    `json:"host"`
-	TS   int64     `json:"ts"`
-	RTT  []float64 `json:"rtt"`
+	Kind     string    `json:"kind"`
+	Host     string    `json:"host"`
+	TS       int64     `json:"ts"`
+	Step     int       `json:"step"`
+	Interval float64   `json:"interval"`
+	RTT      []float64 `json:"rtt"`
 }
 
 // TraceEvery 是线路追踪的间隔：每个目标每这么久追踪一次，一轮里的目标在这段时间内均匀错开（任务 04）。
