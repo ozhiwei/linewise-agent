@@ -56,20 +56,41 @@ func (t warnTap) WithGroup(n string) slog.Handler {
 
 type panel struct {
 	server, spool, logPath, stopHint string
+	installHint                      []string
 	started                          time.Time
 	mu                               sync.Mutex
 	warns                            []string
 }
 
+// installHintLines 生成 run 前台运行面板里的“装成后台服务”提示行（带当前命令路径与 token）。
+func installHintLines(goos, prog, srv, tok string) []string {
+	if prog == "" {
+		prog = "linewise-agent"
+	}
+	prefix := ""
+	if goos != "windows" {
+		prefix = "sudo "
+	}
+	cmd := prefix + prog + " install"
+	if srv != "" && srv != defaultServer {
+		cmd += " -server " + srv
+	}
+	cmd += " -token " + tok
+	return []string{
+		agent.Tr("如需装成开机后台服务，按 Ctrl+C 停止后执行：", "To install as an auto-start service, press Ctrl+C and run:"),
+		"  " + cmd,
+	}
+}
+
 // runInteractive：stdout 是终端就用面板方式运行探测点，否则照常把日志打到 stderr。
-func runInteractive(ctx context.Context, srv, tok, spool, level, stopHint string) error {
+func runInteractive(ctx context.Context, srv, tok, spool, level, stopHint string, installHint []string) error {
 	if _, _, ok := termSize(); !ok || !enableVT() {
 		if err := setLogger(os.Stderr, level); err != nil {
 			return err
 		}
 		return startAgent(ctx, srv, tok, spool)
 	}
-	p := &panel{server: srv, spool: spool, logPath: filepath.Join(dataDir(), "linewise.log"), stopHint: stopHint, started: time.Now()}
+	p := &panel{server: srv, spool: spool, logPath: filepath.Join(dataDir(), "linewise.log"), stopHint: stopHint, installHint: installHint, started: time.Now()}
 	if err := os.MkdirAll(dataDir(), 0o755); err != nil {
 		return err
 	}
@@ -109,6 +130,10 @@ func (p *panel) draw() {
 	} else {
 		txt, _ := st.Report(now)
 		lines = append(lines, strings.Split(strings.TrimRight(txt, "\n"), "\n")...)
+	}
+	if len(p.installHint) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, p.installHint...)
 	}
 	p.mu.Lock()
 	if len(p.warns) > 0 {

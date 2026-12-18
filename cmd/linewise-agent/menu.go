@@ -697,7 +697,7 @@ func (m *menu) status(s menuState) {
 func (m *menu) runHere() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	err := runInteractive(ctx, m.cfg.Server, m.cfg.Token, spoolDir(), m.cfg.LogLevel, agent.Tr("按 Ctrl+C 回到菜单", "Press Ctrl+C to return to menu"))
+	err := runInteractive(ctx, m.cfg.Server, m.cfg.Token, spoolDir(), m.cfg.LogLevel, agent.Tr("按 Ctrl+C 回到菜单", "Press Ctrl+C to return to menu"), nil)
 	if err != nil && ctx.Err() == nil {
 		m.header()
 		fail(agent.Tr("直接运行出错", "Foreground run failed"), err)
