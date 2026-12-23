@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -28,22 +29,24 @@ import (
 func usageText() string {
 	return agent.Tr(`用法:
   linewise-agent run       [-server 中心地址] [-token token] [-spool 目录] [-log-level info] [-lang zh|en]  前台运行；token 用 -token 或环境变量 LINEWISE_TOKEN
-  linewise-agent install   [-server 中心地址] [-token token] [-log-level info] [-lang zh|en]  装成开机后台服务并启动（已安装则更新配置并重启）
+  linewise-agent install   [-server 中心地址] [-token token] [-log-level info] [-lang zh|en]  装成开机后台服务并启动（已安装则更新配置并重启；服务用的是别的程序文件时换成本程序）
+  linewise-agent upgrade   [-lang zh|en]  从 GitHub 下载最新版并把服务换成它（新版起不来自动退回）
   linewise-agent start     [-lang zh|en]  启动服务
   linewise-agent stop      [-lang zh|en]  停止服务
   linewise-agent uninstall [-lang zh|en]  卸载服务
   linewise-agent status    [-spool 目录] [-lang zh|en]  看探测点是否在运行、累计上报多少、本地还有多少没上报
   （中心地址默认 `+defaultServer+`，缓冲目录默认可执行文件旁边的 linewise-data/spool）
-  linewise-agent [-token token] [-lang zh|en]  菜单：填 token、安装/启动/重启/停止/卸载服务、看状态、直接运行、切换语言（Windows 双击 linewise-agent.exe 也是它）
+  linewise-agent [-token token] [-lang zh|en]  菜单：填 token、安装/升级/启动/重启/停止/卸载服务、看状态、直接运行、切换语言（Windows 双击 linewise-agent.exe 也是它）
   linewise-agent -version  输出版本号`, `Usage:
   linewise-agent run       [-server URL] [-token TOKEN] [-spool DIR] [-log-level info] [-lang zh|en]  Run in foreground; token via -token or LINEWISE_TOKEN
-  linewise-agent install   [-server URL] [-token TOKEN] [-log-level info] [-lang zh|en]  Install and start as an auto-start service (updates config & restarts if installed)
+  linewise-agent install   [-server URL] [-token TOKEN] [-log-level info] [-lang zh|en]  Install and start as an auto-start service (updates config & restarts if installed; switches the service to this program if it runs another file)
+  linewise-agent upgrade   [-lang zh|en]  Download the latest version from GitHub and switch the service to it (rolls back if it fails to start)
   linewise-agent start     [-lang zh|en]  Start service
   linewise-agent stop      [-lang zh|en]  Stop service
   linewise-agent uninstall [-lang zh|en]  Uninstall service
   linewise-agent status    [-spool DIR] [-lang zh|en]  Check whether the agent is running, rounds reported, and pending spool
   (Default server: `+defaultServer+`, default spool: linewise-data/spool next to the binary)
-  linewise-agent [-token TOKEN] [-lang zh|en]  Interactive menu: set token, install/start/restart/stop/uninstall service, view status, run in foreground, switch language
+  linewise-agent [-token TOKEN] [-lang zh|en]  Interactive menu: set token, install/upgrade/start/restart/stop/uninstall service, view status, run in foreground, switch language
   linewise-agent -version  Print version`)
 }
 
@@ -87,6 +90,8 @@ func runCommand(cmd string, args []string) error {
 		err = runAgent(ctx, args)
 	case "install":
 		err = runInstall(ctx, args)
+	case "upgrade":
+		err = runUpgrade(ctx, args)
 	case "start":
 		err = runStart(args)
 	case "stop":
@@ -169,7 +174,26 @@ func runInstall(ctx context.Context, args []string) error {
 	if err := l.UnmarshalText([]byte(*level)); err != nil {
 		return fmt.Errorf("%s: %q", agent.Tr("日志等级只能是 debug、info、warn、error", "log level must be debug, info, warn, or error"), *level)
 	}
-	cfg, err := loadConfig()
+	installed, _ := serviceState()
+	var plan switchPlan
+	switching := false
+	if installed {
+		self, err := selfPath()
+		if err != nil {
+			return err
+		}
+		if plan, switching, err = planSwitch(self, version.Version); err != nil {
+			return err
+		}
+		if switching && plan.move && !confirmMove(plan, bufio.NewReader(os.Stdin)) {
+			return errNotMoved()
+		}
+	}
+	cfgDir := dataDir()
+	if switching && plan.move {
+		cfgDir = dataDirIn(plan.oldDir) // 数据还在旧目录，换的时候才搬过来
+	}
+	cfg, err := loadConfigIn(cfgDir)
 	if err != nil {
 		return fmt.Errorf("%s: %w", agent.Tr("读取配置失败", "failed to load config"), err)
 	}
@@ -193,10 +217,18 @@ func runInstall(ctx context.Context, args []string) error {
 	if l := agent.NormalizeLang(*lang); l != "" {
 		cfg.Lang = l
 	}
-	if err := saveConfig(cfg); err != nil {
-		return fmt.Errorf("%s: %w", agent.Tr("保存配置失败", "failed to save config"), err)
+	save := func() error {
+		if err := saveConfig(cfg); err != nil {
+			return fmt.Errorf("%s: %w", agent.Tr("保存配置失败", "failed to save config"), err)
+		}
+		return nil
 	}
-	installed, _ := serviceState()
+	if switching {
+		return finishSwitch(plan, save)
+	}
+	if err := save(); err != nil {
+		return err
+	}
 	since := time.Now()
 	if installed {
 		if err := restartService(); err != nil {
@@ -218,15 +250,29 @@ func runInstall(ctx context.Context, args []string) error {
 		}
 	}
 	reportStarted(since)
-	exe, _ := os.Executable()
+	printLayout()
+	return nil
+}
+
+// printLayout 提醒程序和数据在哪、不要挪动。
+func printLayout() {
+	exe, _ := selfPath()
+	dir := filepath.Dir(exe)
 	if agent.IsEnglish() {
-		fmt.Println("  Do not move " + exe + " or the service will not find it.")
+		fmt.Println("  Program and data are in " + dir + "; do not move this directory, or the service will not find it.")
 		fmt.Println("  Config, spool, and logs are in " + dataDir())
 	} else {
-		fmt.Println("  不要再挪动 " + exe + " 的位置，否则服务会找不到它。")
+		fmt.Println("  程序和数据都在 " + dir + "，不要挪动这个目录，否则服务会找不到它。")
 		fmt.Println("  配置、缓冲、日志在 " + dataDir())
 	}
-	return nil
+}
+
+// runUpgrade 是 linewise-agent upgrade：从 GitHub 下载最新版并把服务换成它。
+func runUpgrade(ctx context.Context, args []string) error {
+	if _, err := parseSvcArgs("upgrade", args); err != nil {
+		return err
+	}
+	return upgradeService(ctx)
 }
 
 func parseSvcArgs(name string, args []string) (running bool, err error) {
@@ -298,7 +344,7 @@ func startAgent(ctx context.Context, srv, tok, spool string) error {
 	}
 	slog.Info(agent.Tr("探测点启动", "agent started"), "version", version.Version, "server", srv, "spool", spool)
 	return agent.Run(ctx, agent.Config{Server: srv, Token: tok, Spool: spool,
-		Ping:  map[string]agent.PingFunc{wire.ICMP: p.Round, wire.TCP: probe.TCP{Port: "80"}.Round},
+		Ping:  map[string]agent.PingFunc{wire.ICMP: p.Round, wire.TCP: probe.TCP{}.Round},
 		Trace: tracer()})
 }
 

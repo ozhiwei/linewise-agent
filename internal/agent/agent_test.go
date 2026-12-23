@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"linewise/internal/version"
 	"linewise/internal/wire"
 )
 
@@ -428,3 +429,22 @@ func TestReportNotRunning(t *testing.T) {
 }
 
 // 菜单靠 Check 区分“token 被拒”（要重新领取）和“连不上中心”（token 可能没问题）。
+
+// 拉目标清单时带上探测点版本（中心按它决定是否下发 IPv6 目标）。
+func TestTargetsRequestCarriesVersion(t *testing.T) {
+	got := make(chan string, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get(wire.VersionHeader)
+		json.NewEncoder(w).Encode(wire.TargetsResp{Cadence: wire.DefaultCadence, Targets: []wire.Probe{{Kind: wire.ICMP, Host: "192.0.2.1"}}})
+	}))
+	defer ts.Close()
+	old := version.Version
+	version.Version = "v0.2.0"
+	defer func() { version.Version = old }()
+	if _, err := Check(context.Background(), ts.URL, tok); err != nil {
+		t.Fatal(err)
+	}
+	if v := <-got; v != "v0.2.0" {
+		t.Fatalf("请求头 %s = %q，want v0.2.0", wire.VersionHeader, v)
+	}
+}

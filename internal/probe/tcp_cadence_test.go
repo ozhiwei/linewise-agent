@@ -23,7 +23,6 @@ func TestTCPCadenceCutoffAndOverlap(t *testing.T) {
 	}
 
 	p := TCP{
-		Port: "80",
 		clk:  clk,
 		dial: func(ctx context.Context, addr string) float64 {
 			mu.Lock()
@@ -38,7 +37,7 @@ func TestTCPCadenceCutoffAndOverlap(t *testing.T) {
 	// 第 1 轮：start=0s，轮长 3s、包间隔 1s、每轮 3 包（计划 0s、1s、2s）
 	cad := wire.Cadence{Step: 3, Interval: 1, Count: 3}
 	r1Ch := make(chan map[string][]float64, 1)
-	go func() { r1Ch <- p.Round(context.Background(), []string{"192.0.2.10"}, t0, cad) }()
+	go func() { r1Ch <- p.Round(context.Background(), []string{"192.0.2.10:80"}, t0, cad) }()
 
 	// pkt 0 在 t=0 发出，返回 1500ms（晚于 1s 间隔但在 2s 内）
 	if idx := <-started; idx != 0 {
@@ -57,7 +56,7 @@ func TestTCPCadenceCutoffAndOverlap(t *testing.T) {
 	clk.AdvanceTo(t0.Add(3 * time.Second))
 	r2Ch := make(chan map[string][]float64, 1)
 	go func() {
-		r2Ch <- p.Round(context.Background(), []string{"192.0.2.10"}, t0.Add(3*time.Second), wire.Cadence{Step: 3, Interval: 1, Count: 2})
+		r2Ch <- p.Round(context.Background(), []string{"192.0.2.10:80"}, t0.Add(3*time.Second), wire.Cadence{Step: 3, Interval: 1, Count: 2})
 	}()
 
 	// 第 2 轮 pkt 0 在 t=3s 发出（idx=2），此时第 1 轮的 pkt 0 和 pkt 1 仍在等待
@@ -72,7 +71,7 @@ func TestTCPCadenceCutoffAndOverlap(t *testing.T) {
 	release[1] <- wire.RTTLost
 
 	r1 := <-r1Ch
-	got1 := r1["192.0.2.10"]
+	got1 := r1["192.0.2.10:80"]
 	if len(got1) != 3 || got1[0] != 1500 || got1[1] != wire.RTTLost || got1[2] != wire.RTTUnsent {
 		t.Fatalf("TCP round 1 = %v, want [1500 -1 -2]", got1)
 	}
@@ -85,7 +84,7 @@ func TestTCPCadenceCutoffAndOverlap(t *testing.T) {
 	release[3] <- 45
 
 	r2 := <-r2Ch
-	got2 := r2["192.0.2.10"]
+	got2 := r2["192.0.2.10:80"]
 	if len(got2) != 2 || got2[0] != 30 || got2[1] != 45 {
 		t.Fatalf("TCP round 2 = %v, want [30 45]", got2)
 	}

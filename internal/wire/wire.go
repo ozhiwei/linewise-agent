@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 )
 
 const (
@@ -86,11 +87,17 @@ func (c Cadence) ValidateLang(en bool) error {
 	return nil
 }
 
-// Kind 是探测方式。
+// Kind 是探测方式（ADR-0014）：ICMP = ping；TCP = 按端口列表选一个有回应的端口建连计时；
+// Auto = 优先 TCP，端口列表里的端口都不回应而 ping 有回应时改用 ICMP。
+// Auto 只是清单里的写法和下发给探测点的选择规则，上报和存储都按实际用的 ICMP 或 TCP。
 const (
 	ICMP = "icmp"
 	TCP  = "tcp"
+	Auto = "auto"
 )
+
+// DefaultTCPPorts 是中心没设置时的 TCP 端口列表：按顺序试，用第一个有回应（连上或被拒绝）的端口。
+var DefaultTCPPorts = []int{80, 443}
 
 // Probe 是探测点要测的一个对象：同一个 host 被多个目标引用时只测一次。
 type Probe struct {
@@ -98,10 +105,16 @@ type Probe struct {
 	Host string `json:"host"`
 }
 
-// TargetsResp 是 GET /api/agent/targets 的返回：当前探测点的测量节奏和目标列表。
+// VersionHeader 是探测点请求中心时带上自己探测点版本（internal/version，本地开发构建是 dev）的请求头；
+// 中心按它决定是否下发 IPv6 目标，老中心不认这个头、照常工作。
+const VersionHeader = "X-Linewise-Version"
+
+// TargetsResp 是 GET /api/agent/targets 的返回：当前探测点的测量节奏、目标列表和 TCP 端口列表。
+// 只给能用 Auto 的探测点发 Ports（老探测点 TCP 固定用 80，收到也不认）；没有 Ports 时用 DefaultTCPPorts。
 type TargetsResp struct {
 	Cadence Cadence `json:"cadence"`
 	Targets []Probe `json:"targets"`
+	Ports   []int   `json:"ports,omitempty"`
 }
 
 // Round 是一轮的结果：TS = 这一轮的开始（unix 秒），Step = 轮长（秒），Interval = 包间隔（秒），
@@ -113,6 +126,7 @@ type Round struct {
 	Step     int       `json:"step"`
 	Interval float64   `json:"interval"`
 	RTT      []float64 `json:"rtt"`
+	Port     int       `json:"port,omitempty"` // TCP 这一轮用的端口（老探测点不带，固定是 80）
 }
 
 // TraceEvery 是线路追踪的间隔：每个目标每这么久追踪一次，一轮里的目标在这段时间内均匀错开（任务 04）。
@@ -171,4 +185,17 @@ type Trace struct {
 	Host  string `json:"host"`
 	OK    int64  `json:"ok"`
 	Route *Route `json:"route,omitempty"`
+}
+
+// TargetAddr 返回目标 host 写的 IP 地址（IPv4-mapped 写法还原成 IPv4）；host 是域名时 ok = false。
+func TargetAddr(host string) (a netip.Addr, ok bool) {
+	a, err := netip.ParseAddr(host)
+	return a.Unmap(), err == nil
+}
+
+// IsIPv6Target 判断目标是否测 IPv6（ADR-0013）：只有写成 IPv6 地址的才测 IPv6，
+// IPv4 地址、IPv4-mapped 写法和域名都测 IPv4（域名只查 IPv4 地址）。探测点选协议和中心判断"本机没有 IPv6"都按它。
+func IsIPv6Target(host string) bool {
+	a, ok := TargetAddr(host)
+	return ok && a.Is6()
 }

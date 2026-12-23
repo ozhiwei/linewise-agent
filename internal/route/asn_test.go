@@ -37,3 +37,39 @@ func TestFillLooksUpOriginASAndLine(t *testing.T) {
 		t.Fatalf("同一个 IP 应只查一次: %v", asked)
 	}
 }
+
+// IPv6 跳按 nibble 倒序查 origin6.asn.cymru.com；唯一本地、链路本地、回环等不查；查过的同样记住。
+func TestFillLooksUpIPv6OriginAS(t *testing.T) {
+	const google = "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.origin6.asn.cymru.com"
+	const unicom = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.7.0.2.8.8.0.4.2.origin6.asn.cymru.com"
+	asked := map[string]int{}
+	a := &ASN{LookupTXT: func(_ context.Context, name string) ([]string, error) {
+		asked[name]++
+		switch name {
+		case google:
+			return []string{"15169 | 2001:4860::/32 | US | arin | 2005-03-14"}, nil
+		case unicom:
+			return []string{"4837 | 2408:8000::/20 | CN | apnic | 2012-01-01"}, nil
+		}
+		t.Errorf("不该查: %s", name)
+		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+	}}
+	r := wire.Route{IP: "2001:4860:4860::8888", Hops: []wire.Hop{
+		{IP: "fd12:3456::1"}, {IP: "fe80::1"}, {IP: "::1"}, {IP: "ff02::1"}, {IP: "", RTT: -1},
+		{IP: "2408:8207::1"}, {IP: "2001:4860:4860::8888"}}}
+	a.Fill(context.Background(), &r)
+	var got []string
+	for _, h := range r.Hops {
+		got = append(got, h.AS)
+	}
+	if !slices.Equal(got, []string{"", "", "", "", "", "AS4837", "AS15169"}) {
+		t.Fatalf("AS = %v", got)
+	}
+	if !slices.Equal(r.Line, []string{"4837", "15169"}) {
+		t.Fatalf("Line = %v", r.Line)
+	}
+	a.Fill(context.Background(), &r)
+	if asked[google] != 1 || asked[unicom] != 1 {
+		t.Fatalf("同一个 IP 应只查一次: %v", asked)
+	}
+}

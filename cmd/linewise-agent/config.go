@@ -18,9 +18,12 @@ type config struct {
 func configPath() string { return filepath.Join(dataDir(), "linewise.json") }
 
 // loadConfig 读配置；文件不存在时返回默认值（token 为空），没有错误。
-func loadConfig() (config, error) {
+func loadConfig() (config, error) { return loadConfigIn(dataDir()) }
+
+// loadConfigIn 读数据目录 dir 里的配置（换服务程序时读旧目录的）。
+func loadConfigIn(dir string) (config, error) {
 	c := config{Server: defaultServer, LogLevel: "info"}
-	b, err := os.ReadFile(configPath())
+	b, err := os.ReadFile(filepath.Join(dir, "linewise.json"))
 	if os.IsNotExist(err) {
 		return c, nil
 	}

@@ -3,6 +3,7 @@ package wire
 import (
 	"encoding/json"
 	"math"
+	"net/netip"
 	"testing"
 )
 
@@ -123,5 +124,27 @@ func TestRoundJSONWithCadenceAndSentinels(t *testing.T) {
 	if out.Step != 60 || out.Interval != 1.5 || len(out.RTT) != 3 ||
 		out.RTT[0] != 12.3 || out.RTT[1] != -1 || out.RTT[2] != -2 {
 		t.Fatalf("round-trip mismatch: %+v (json: %s)", out, b)
+	}
+}
+
+// ADR-0013：只有写成 IPv6 地址的目标测 IPv6；IPv4 地址、IPv4-mapped 写法和域名都测 IPv4。
+func TestIsIPv6Target(t *testing.T) {
+	for host, want := range map[string]bool{
+		"2606:4700:4700::1111": true,
+		"::1":                  true,
+		"192.0.2.1":            false,
+		"::ffff:192.0.2.1":     false,
+		"example.com":          false,
+		"localhost":            false,
+	} {
+		if got := IsIPv6Target(host); got != want {
+			t.Errorf("%s: got %v want %v", host, got, want)
+		}
+	}
+	if a, ok := TargetAddr("::ffff:192.0.2.1"); !ok || a != netip.MustParseAddr("192.0.2.1") {
+		t.Errorf("IPv4-mapped 应还原成 IPv4: %v %v", a, ok)
+	}
+	if _, ok := TargetAddr("example.com"); ok {
+		t.Error("域名不是地址字面量")
 	}
 }

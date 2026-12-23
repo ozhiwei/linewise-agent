@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -32,4 +33,38 @@ func TestRoundLoopback(t *testing.T) {
 			t.Fatalf("TEST-NET should be lost: %v", r["192.0.2.1"])
 		}
 	}
+}
+
+// 一轮里同时测 IPv4 和 IPv6 回环（用短节奏，-short 也跑；没有 IPv6 回环时跳过）：每个包都收到回包。
+func TestRoundIPv6Loopback(t *testing.T) {
+	if !hasIPv6Loopback() {
+		t.Skip("没有 IPv6 回环")
+	}
+	p, err := NewPinger()
+	if err != nil {
+		t.Skip(err)
+	}
+	cad := wire.Cadence{Step: 4, Interval: 1, Count: 3}
+	for _, hosts := range [][]string{{"::1"}, {"127.0.0.1", "::1"}} {
+		r := p.Round(context.Background(), hosts, time.Now(), cad)
+		for _, h := range hosts {
+			if len(r[h]) != cad.Count {
+				t.Fatalf("%v: %v", hosts, r)
+			}
+			for _, v := range r[h] {
+				if v < 0 || v > 50 {
+					t.Fatalf("%v: %s rtt %v", hosts, h, r[h])
+				}
+			}
+		}
+	}
+}
+
+func hasIPv6Loopback() bool {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	ln.Close()
+	return true
 }

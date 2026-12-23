@@ -2,4 +2,7 @@
 // -ldflags "-X linewise/internal/version.Version=<版本>" 编进去；本地开发构建是 dev。
 package version
 
-var Version = "dev"
+// Dev 是本地开发构建的版本号。
+const Dev = "dev"
+
+var Version = Dev

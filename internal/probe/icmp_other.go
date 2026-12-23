@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 
 	"linewise/internal/wire"
 )
@@ -31,35 +33,71 @@ type slot struct {
 	rtt  *float64
 }
 
-// Pinger 整个进程共用一个 ICMP socket（ADR-0006：走系统的 ping 方式，不轮换 ICMP ID）：
-// 优先用无特权的 ping socket（net.ipv4.ping_group_range，ID 由内核分配，和系统 ping 命令同一条路），不行再用 raw socket（ID 取进程号）。
+// icmpSock 是一个 ICMP socket：IPv4 和 IPv6 各一个，共用 Pinger 的序号和在途表（回包按 序号 + 来源地址 认领）。
+type icmpSock struct {
+	conn packetConn
+	raw  bool // raw socket 要自己认 ID；ping socket 由内核按端口分发
+	id   int
+	v6   bool
+}
+
+// Pinger 整个进程共用一个 IPv4 ICMP socket（ADR-0006：走系统的 ping 方式，不轮换 ICMP ID），第一次遇到 IPv6 目标时再开一个 IPv6 的：
+// 优先用无特权的 ping socket（net.ipv4.ping_group_range，IPv6 同样受它控制；ID 由内核分配，和系统 ping 命令同一条路），不行再用 raw socket（ID 取进程号）。
 type Pinger struct {
-	conn    packetConn
+	v4      icmpSock
 	clk     clock
-	raw     bool
-	id      int
 	mu      sync.Mutex
 	seq     uint16
 	pending map[uint16]*slot
+
+	mu6 sync.Mutex
+	v6  *icmpSock // 打不开时不缓存失败，下一轮再试（本机开通 IPv6 后不用重启）
 }
 
 func NewPinger() (*Pinger, error) {
-	raw := false
-	c, err := icmp.ListenPacket("udp4", "0.0.0.0")
+	s, err := listenICMP(false)
 	if err != nil {
-		c, err = icmp.ListenPacket("ip4:icmp", "0.0.0.0")
-		if err != nil {
-			return nil, fmt.Errorf("打不开 ICMP socket（需要 net.ipv4.ping_group_range 包含当前用户，或 root / CAP_NET_RAW）: %w", err)
-		}
-		raw = true
+		return nil, err
 	}
-	return newPingerWithConn(c, realClock{}, raw, os.Getpid()&0xffff), nil
+	return newPinger(s, realClock{}), nil
 }
 
-func newPingerWithConn(c packetConn, clk clock, raw bool, id int) *Pinger {
-	p := &Pinger{conn: c, clk: clk, raw: raw, id: id, pending: map[uint16]*slot{}}
-	go p.read()
+func listenICMP(v6 bool) (icmpSock, error) {
+	id := os.Getpid() & 0xffff
+	ping, raw, addr := "udp4", "ip4:icmp", "0.0.0.0"
+	if v6 {
+		ping, raw, addr = "udp6", "ip6:ipv6-icmp", "::"
+	}
+	c, err := icmp.ListenPacket(ping, addr)
+	if err == nil {
+		return icmpSock{conn: c, id: id, v6: v6}, nil
+	}
+	c, err2 := icmp.ListenPacket(raw, addr)
+	if err2 != nil {
+		return icmpSock{}, fmt.Errorf("打不开 %s ICMP socket（需要 net.ipv4.ping_group_range 包含当前用户，或 root / CAP_NET_RAW）: %w", ping, errors.Join(err, err2))
+	}
+	return icmpSock{conn: c, raw: true, id: id, v6: v6}, nil
+}
+
+func newPinger(s icmpSock, clk clock) *Pinger {
+	p := &Pinger{v4: s, clk: clk, pending: map[uint16]*slot{}}
+	go p.read(s)
 	return p
+}
+
+// sock6 返回 IPv6 socket，还没开就现在开。
+func (p *Pinger) sock6() (*icmpSock, error) {
+	p.mu6.Lock()
+	defer p.mu6.Unlock()
+	if p.v6 == nil {
+		s, err := listenICMP(true)
+		if err != nil {
+			return nil, err
+		}
+		p.v6 = &s
+		go p.read(s)
+	}
+	return p.v6, nil
 }
 
 func addrOf(a net.Addr) netip.Addr {
@@ -70,15 +108,19 @@ func addrOf(a net.Addr) netip.Addr {
 	case *net.IPAddr:
 		ip = v.IP
 	}
-	r, _ := netip.AddrFromSlice(ip.To4())
-	return r
+	r, _ := netip.AddrFromSlice(ip)
+	return r.Unmap()
 }
 
-func (p *Pinger) read() {
+func (p *Pinger) read(s icmpSock) {
 	clk := getClock(p.clk)
+	proto, reply := 1, icmp.Type(ipv4.ICMPTypeEchoReply)
+	if s.v6 {
+		proto, reply = 58, ipv6.ICMPTypeEchoReply
+	}
 	buf := make([]byte, 1500)
 	for {
-		n, peer, err := p.conn.ReadFrom(buf)
+		n, peer, err := s.conn.ReadFrom(buf)
 		now := clk.Now()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
@@ -86,19 +128,19 @@ func (p *Pinger) read() {
 			}
 			continue
 		}
-		m, err := icmp.ParseMessage(1, buf[:n])
-		if err != nil || m.Type != ipv4.ICMPTypeEchoReply {
+		m, err := icmp.ParseMessage(proto, buf[:n])
+		if err != nil || m.Type != reply {
 			continue
 		}
 		e, ok := m.Body.(*icmp.Echo)
-		if !ok || (p.raw && e.ID != p.id) { // ping socket 由内核按端口分发，raw socket 要自己认 ID
+		if !ok || (s.raw && e.ID != s.id) {
 			continue
 		}
 		ip := addrOf(peer)
 		p.mu.Lock()
-		if s := p.pending[uint16(e.Seq)]; s != nil && s.ip == ip {
-			if d := now.Sub(s.sent); d >= 0 && d <= Timeout {
-				*s.rtt = float64(d.Microseconds()) / 1000
+		if sl := p.pending[uint16(e.Seq)]; sl != nil && sl.ip == ip {
+			if d := now.Sub(sl.sent); d >= 0 && d <= Timeout {
+				*sl.rtt = float64(d.Microseconds()) / 1000
 			}
 			delete(p.pending, uint16(e.Seq))
 		}
@@ -111,24 +153,30 @@ type sentSlot struct {
 	s   *slot
 }
 
-func (p *Pinger) send(ip netip.Addr, rtt *float64) sentSlot {
+// send 发一个包；发不出去时按 sendErrRTT 把这个包记成丢失或未发。
+func (p *Pinger) send(so *icmpSock, ip netip.Addr, rtt *float64) sentSlot {
 	clk := getClock(p.clk)
 	p.mu.Lock()
 	p.seq++
 	seq := p.seq
-	b, _ := (&icmp.Message{Type: ipv4.ICMPTypeEcho, Body: &icmp.Echo{ID: p.id, Seq: int(seq), Data: payload}}).Marshal(nil)
+	var typ icmp.Type = ipv4.ICMPTypeEcho
+	if so.v6 {
+		typ = ipv6.ICMPTypeEchoRequest // 校验和由内核算（ping socket 和 IPv6 raw socket 都是）
+	}
+	b, _ := (&icmp.Message{Type: typ, Body: &icmp.Echo{ID: so.id, Seq: int(seq), Data: payload}}).Marshal(nil)
 	var dst net.Addr = &net.UDPAddr{IP: ip.AsSlice()}
-	if p.raw {
+	if so.raw {
 		dst = &net.IPAddr{IP: ip.AsSlice()}
 	}
 	s := &slot{ip: ip, rtt: rtt, sent: clk.Now()}
 	p.pending[seq] = s
 	p.mu.Unlock()
-	if _, err := p.conn.WriteTo(b, dst); err != nil {
+	if _, err := so.conn.WriteTo(b, dst); err != nil {
 		p.mu.Lock()
 		if p.pending[seq] == s {
 			delete(p.pending, seq)
 		}
+		*rtt = sendErrRTT(ip, err)
 		p.mu.Unlock()
 	}
 	return sentSlot{seq: seq, s: s}
@@ -156,8 +204,20 @@ func (p *Pinger) Round(ctx context.Context, hosts []string, start time.Time, c w
 		}
 		p.mu.Unlock()
 	}()
+	var s6 *icmpSock
+	var err6 error
+	if slices.ContainsFunc(ts, func(t *target) bool { return t.ip.Is6() }) {
+		s6, err6 = p.sock6()
+	}
 	ok, sentAny, lastSent := schedule(ctx, clk, ts, start, c, func(t *target, k int) {
-		seqs = append(seqs, p.send(t.ip, &t.rtt[k]))
+		so := &p.v4
+		if t.ip.Is6() {
+			if so = s6; so == nil {
+				t.rtt[k] = sendErrRTT(t.ip, err6)
+				return
+			}
+		}
+		seqs = append(seqs, p.send(so, t.ip, &t.rtt[k]))
 	})
 	if !ok {
 		return nil

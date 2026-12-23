@@ -110,7 +110,7 @@ func (c *fakeICMPConn) deliver(t *testing.T, seq uint16, ip netip.Addr) {
 func newTestPinger(t *testing.T, clk *fakeClock) (*Pinger, *fakeICMPConn) {
 	t.Helper()
 	conn := newFakeICMPConn(clk, 42)
-	p := newPingerWithConn(conn, clk, false, 42)
+	p := newPinger(icmpSock{conn: conn, id: 42}, clk)
 	conn.waitReaderIdle(t)
 	t.Cleanup(conn.Close)
 	return p, conn

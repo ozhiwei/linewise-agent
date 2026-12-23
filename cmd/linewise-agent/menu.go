@@ -37,6 +37,7 @@ const (
 
 type menuState struct {
 	admin, installed, running bool
+	other                     bool // 服务用的是别的程序文件（不是正在运行的这个）
 	token                     tokenState
 }
 
@@ -45,6 +46,7 @@ type menuAction int
 
 const (
 	actInstall menuAction = iota
+	actUpgrade
 	actStart
 	actRestart
 	actStop
@@ -74,9 +76,14 @@ func menuItems(s menuState) []menuItem {
 	add(s.admin && !s.installed && s.token == tokenOK, actInstall,
 		agent.Tr("安装服务", "Install service"),
 		agent.Tr("开机自动运行，不用登录", "Start automatically at boot"))
+	upNote := agent.Tr("从 GitHub 下载最新版", "Download the latest version from GitHub")
+	if s.other {
+		upNote = agent.Tr("把服务换成本程序 ", "Switch the service to this program ") + version.Version
+	}
 	add(svc && !s.running, actStart, agent.Tr("启动服务", "Start service"), "")
 	add(svc && s.running, actRestart, agent.Tr("重启服务", "Restart service"), "")
 	add(svc && s.running, actStop, agent.Tr("停止服务", "Stop service"), "")
+	add(svc, actUpgrade, agent.Tr("升级服务", "Upgrade service"), upNote)
 	add(svc, actUninstall, agent.Tr("卸载服务", "Uninstall service"), "")
 	add(true, actStatus, agent.Tr("显示状态", "Show status"), "")
 	add(s.admin && s.token == tokenOK && !s.running, actRunHere,
@@ -205,6 +212,9 @@ func (m *menu) run(flagToken string) error {
 		}
 		return fmt.Errorf("配置 %s 格式不对，修好或删掉它再运行: %w", configPath(), err)
 	}
+	if err == nil && cfg.Token == "" {
+		cfg = serviceConfig(cfg) // 新程序放在别的目录、还没换过去时，先用服务那边的配置
+	}
 	m.cfg = cfg
 	switch {
 	case err != nil:
@@ -224,6 +234,22 @@ func (m *menu) run(flagToken string) error {
 			return nil
 		}
 	}
+}
+
+// serviceConfig：服务用的是别的目录里的程序时读那边的配置，读不到就还是 cfg。
+func serviceConfig(cfg config) config {
+	reg, err := serviceProgram()
+	if err != nil {
+		return cfg
+	}
+	exe, err := realPath(reg)
+	if err != nil {
+		return cfg
+	}
+	if c, err := loadConfigIn(dataDirIn(filepath.Dir(exe))); err == nil && c.Token != "" {
+		return c
+	}
+	return cfg
 }
 
 // useToken 向中心验证 token；通过了而且和保存的不一样就保存。
@@ -344,6 +370,11 @@ func (m *menu) applyToService() {
 func (m *menu) mainScreen() bool {
 	s := menuState{admin: elevated(), token: m.token}
 	s.installed, s.running = serviceState()
+	if s.admin && s.installed {
+		reg, err1 := serviceProgram()
+		self, err2 := selfPath()
+		s.other = err1 == nil && err2 == nil && !sameFile(reg, self)
+	}
 	st, stErr := agent.ReadStatus(spoolDir())
 	items := menuItems(s)
 	m.cursor = min(m.cursor, len(items)-1)
@@ -381,6 +412,8 @@ func (m *menu) mainScreen() bool {
 	switch picked.act {
 	case actInstall:
 		m.install()
+	case actUpgrade:
+		m.upgrade(s.other)
 	case actUninstall:
 		m.uninstall()
 	case actStart:
@@ -587,10 +620,10 @@ func fail(what string, err error) {
 	fmt.Println("  " + red("✗ "+what+agent.Tr("：", ": ")) + err.Error())
 }
 
-// waitStarted 等 since 之后启动的探测点写出状态（启动时先拉目标再写状态，一般几秒钟），最多 limit。
-func waitStarted(since time.Time, limit time.Duration) (agent.Status, bool) {
+// waitStarted 等 since 之后启动的探测点在缓冲目录 spool 里写出状态（启动时先拉目标再写状态，一般几秒钟），最多 limit。
+func waitStarted(spool string, since time.Time, limit time.Duration) (agent.Status, bool) {
 	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
-		if st, err := agent.ReadStatus(spoolDir()); err == nil && st.Started.After(since.Add(-time.Second)) {
+		if st, err := agent.ReadStatus(spool); err == nil && st.Started.After(since.Add(-time.Second)) {
 			return st, true
 		}
 	}
@@ -599,7 +632,7 @@ func waitStarted(since time.Time, limit time.Duration) (agent.Status, bool) {
 
 // reportStarted 只确认探测点起来了，不等第一轮：一轮从下一个整分钟开始、要测将近 1 分钟。
 func reportStarted(since time.Time) {
-	st, ok := waitStarted(since, 15*time.Second)
+	st, ok := waitStarted(spoolDir(), since, 15*time.Second)
 	if !ok {
 		fmt.Println("  " + red(agent.Tr("✗ 探测点 15 秒内没有启动", "✗ Agent did not start within 15s")) + agent.Tr("，原因看日志：", "; check log: ") + filepath.Join(dataDir(), "linewise.log"))
 		return
@@ -623,14 +656,31 @@ func (m *menu) install() {
 	}
 	fmt.Println("  " + green(agent.Tr("✓ 已装成系统服务并启动", "✓ Service installed and started")) + agent.Tr("，开机自动运行，不用登录", "; runs automatically at boot"))
 	reportStarted(since)
-	exe, _ := os.Executable()
 	fmt.Println()
-	if agent.IsEnglish() {
-		fmt.Println("  Do not move " + exe + " or the service will not find it.")
-		fmt.Println("  Config, spool, and logs are in " + dataDir())
-	} else {
-		fmt.Println("  不要再挪动 " + exe + " 的位置，否则服务会找不到它。")
-		fmt.Println("  配置、缓冲、日志在 " + dataDir())
+	printLayout()
+}
+
+// upgrade：服务用的是别的程序文件时换成本程序（不同目录先问要不要搬数据），否则从 GitHub 下载最新版。
+func (m *menu) upgrade(other bool) {
+	err := func() error {
+		if !other {
+			return upgradeService(context.Background())
+		}
+		self, err := selfPath()
+		if err != nil {
+			return err
+		}
+		p, need, err := planSwitch(self, version.Version)
+		if err != nil || !need {
+			return err
+		}
+		if p.move && !confirmMove(p, m.in) {
+			return errNotMoved()
+		}
+		return finishSwitch(p, nil)
+	}()
+	if err != nil {
+		fmt.Println("  " + red("✗ "+err.Error()))
 	}
 }
 

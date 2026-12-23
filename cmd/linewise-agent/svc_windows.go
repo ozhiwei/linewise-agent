@@ -5,7 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
+	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -67,13 +68,13 @@ func installService() error {
 		return err
 	}
 	defer m.Disconnect()
-	exe, err := os.Executable()
+	entry, err := prepareEntry()
 	if err != nil {
 		return err
 	}
-	s, err := m.CreateService(svcName, exe, mgr.Config{
+	s, err := m.CreateService(svcName, entry, mgr.Config{
 		DisplayName: agent.Tr("Linewise 探测点", "Linewise Agent"),
-		Description: agent.Tr("测量到各 VPS 的丢包和延迟并上报中心。配置、缓冲、日志在 "+dataDir(), "Measures packet loss and latency to VPS targets and reports to Linewise server. Data in "+dataDir()),
+		Description: svcDescription(dataDir()),
 		StartType:   mgr.StartAutomatic,
 	}, "service")
 	if err != nil {
@@ -86,6 +87,49 @@ func installService() error {
 		return fmt.Errorf("%s: %w", agent.Tr("服务装好了但启动失败", "service installed but failed to start"), err)
 	}
 	return nil
+}
+
+func svcDescription(data string) string {
+	return agent.Tr("测量到各 VPS 的丢包和延迟并上报中心。配置、缓冲、日志在 "+data, "Measures packet loss and latency to VPS targets and reports to Linewise server. Data in "+data)
+}
+
+// registerService 让服务运行 exe（固定入口软链），data 是写进服务说明的数据目录。
+func registerService(exe, data string) error {
+	s, close, err := openService()
+	if err != nil {
+		return err
+	}
+	defer close()
+	c, err := s.Config()
+	if err != nil {
+		return err
+	}
+	c.BinaryPathName = syscall.EscapeArg(exe) + " service"
+	c.Description = svcDescription(data)
+	if err := s.UpdateConfig(c); err != nil {
+		return fmt.Errorf("%s: %w", agent.Tr("修改服务失败", "failed to update service"), err)
+	}
+	return nil
+}
+
+// serviceProgram 是服务登记的程序路径（服务命令行里 service 参数前面的部分）。
+func serviceProgram() (string, error) {
+	s, close, err := openService()
+	if err != nil {
+		return "", err
+	}
+	defer close()
+	c, err := s.Config()
+	if err != nil {
+		return "", err
+	}
+	p := strings.TrimSpace(c.BinaryPathName)
+	if strings.HasPrefix(p, `"`) {
+		if i := strings.Index(p[1:], `"`); i >= 0 {
+			return p[1 : i+1], nil
+		}
+	}
+	return strings.TrimSuffix(p, " service"), nil
 }
 
 func uninstallService() error {

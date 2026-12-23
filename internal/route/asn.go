@@ -13,6 +13,20 @@ import (
 	"linewise/internal/wire"
 )
 
+// cymruName 是 Team Cymru 的查询名：IPv4 按字节倒序接 origin.asn.cymru.com，IPv6 按 nibble（半字节）倒序接 origin6.asn.cymru.com。
+func cymruName(ip netip.Addr) string {
+	if ip.Is4() {
+		b := ip.As4()
+		return fmt.Sprintf("%d.%d.%d.%d.origin.asn.cymru.com", b[3], b[2], b[1], b[0])
+	}
+	b := ip.As16()
+	var s strings.Builder
+	for i := len(b) - 1; i >= 0; i-- {
+		fmt.Fprintf(&s, "%x.%x.", b[i]&0x0f, b[i]>>4)
+	}
+	return s.String() + "origin6.asn.cymru.com"
+}
+
 // ASN 查各跳 IP 属于哪个 AS（Team Cymru 的 DNS 接口，和 mtr -z 一样），查过的记住一天。
 type ASN struct {
 	LookupTXT func(ctx context.Context, name string) ([]string, error) // nil = 系统 DNS
@@ -40,7 +54,9 @@ func (a *ASN) Fill(ctx context.Context, r *wire.Route) {
 }
 
 func (a *ASN) lookup(ctx context.Context, ip netip.Addr) string {
-	if !ip.Is4() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || cgnat.Contains(ip) {
+	ip = ip.Unmap()
+	// 只查公网单播：内网（含 IPv6 唯一本地 fc00::/7）、CGNAT、回环、链路本地、组播都不查
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || cgnat.Contains(ip) {
 		return ""
 	}
 	a.mu.Lock()
@@ -53,10 +69,9 @@ func (a *ASN) lookup(ctx context.Context, ip netip.Addr) string {
 	if look == nil {
 		look = net.DefaultResolver.LookupTXT
 	}
-	b := ip.As4()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	txt, err := look(ctx, fmt.Sprintf("%d.%d.%d.%d.origin.asn.cymru.com", b[3], b[2], b[1], b[0]))
+	txt, err := look(ctx, cymruName(ip))
 	var de *net.DNSError
 	if err != nil && !(errors.As(err, &de) && de.IsNotFound) {
 		return "" // 超时之类：不记住，下次再查

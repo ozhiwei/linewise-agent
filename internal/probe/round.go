@@ -3,10 +3,12 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"syscall"
 	"time"
 
 	"linewise/internal/wire"
@@ -59,10 +61,12 @@ func resolveAll(ctx context.Context, hosts []string, count int) []*target {
 	return ts
 }
 
+// resolve 按 wire.IsIPv6Target 的规则（ADR-0013）给目标取地址，ICMP、TCP 和线路追踪都从这里取：
+// host 写 IPv6 地址返回的地址 Is6，写 IPv4 地址（含 IPv4-mapped 写法）或域名都返回 IPv4，域名只查 IPv4 地址。
 func resolve(ctx context.Context, host string) (netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !ip.Is4() {
-			return netip.Addr{}, fmt.Errorf("%s: 只支持 IPv4", host)
+	if ip, ok := wire.TargetAddr(host); ok {
+		if ip.Zone() != "" {
+			return netip.Addr{}, fmt.Errorf("%s: 不支持带 zone 的地址", host)
 		}
 		return ip, nil
 	}
@@ -99,6 +103,21 @@ func schedule(ctx context.Context, clk clock, ts []*target, start time.Time, c w
 		}
 	}
 	return true, sentAny, lastSent
+}
+
+// sendErrRTT 决定发包出错的这个包怎么记（ICMP 发包、TCP 建连前的本机路由检查共用；Windows 的 IPv6 发包也用它归类）：
+// 发 IPv6 包时系统报网络不可达、无路由、不支持地址族，说明本机没有 IPv6，记未发（不算丢包、不参与探测点断网判定）；
+// 其他错误记丢失。每个包单独判断，不缓存"本机有没有 IPv6"，开通或断开后下一轮就生效。IPv4 包出错照旧记丢失。
+func sendErrRTT(ip netip.Addr, err error) float64 {
+	var e syscall.Errno
+	if ip.Is6() && errors.As(err, &e) {
+		switch e {
+		case syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EAFNOSUPPORT,
+			wsaENetUnreach, wsaEHostUnreach, wsaEAFNoSupport:
+			return wire.RTTUnsent
+		}
+	}
+	return wire.RTTLost
 }
 
 func results(ts []*target) map[string][]float64 {

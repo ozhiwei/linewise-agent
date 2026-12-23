@@ -24,10 +24,10 @@ func TestMenuItems(t *testing.T) {
 		want string
 	}{
 		{"未安装、token 通过", menuState{admin: true, token: tokenOK}, "安装服务、显示状态、直接运行、更换 token、语言 / Language、退出"},
-		{"在运行：重启、停止、卸载，不给直接运行", menuState{admin: true, installed: true, running: true, token: tokenOK}, "重启服务、停止服务、卸载服务、显示状态、更换 token、语言 / Language、退出"},
-		{"已停止：启动、卸载", menuState{admin: true, installed: true, token: tokenOK}, "启动服务、卸载服务、显示状态、直接运行、更换 token、语言 / Language、退出"},
+		{"在运行：重启、停止、升级、卸载，不给直接运行", menuState{admin: true, installed: true, running: true, token: tokenOK}, "重启服务、停止服务、升级服务、卸载服务、显示状态、更换 token、语言 / Language、退出"},
+		{"已停止：启动、升级、卸载", menuState{admin: true, installed: true, token: tokenOK}, "启动服务、升级服务、卸载服务、显示状态、直接运行、更换 token、语言 / Language、退出"},
 		{"没有管理员权限", menuState{installed: true, running: true, token: tokenOK}, "显示状态、更换 token、语言 / Language、退出"},
-		{"token 失效：不能安装、不能直接运行，卸载停止照常", menuState{admin: true, installed: true, running: true, token: tokenRejected}, "重启服务、停止服务、卸载服务、显示状态、更换 token、语言 / Language、退出"},
+		{"token 失效：不能安装、不能直接运行，卸载停止升级照常", menuState{admin: true, installed: true, running: true, token: tokenRejected}, "重启服务、停止服务、升级服务、卸载服务、显示状态、更换 token、语言 / Language、退出"},
 		{"连不上中心、未安装", menuState{admin: true, token: tokenUnreachable}, "显示状态、更换 token、语言 / Language、退出"},
 		{"还没有 token", menuState{admin: true, token: tokenMissing}, "显示状态、更换 token、语言 / Language、退出"},
 		{"没权限读配置", menuState{installed: true, running: true, token: tokenUnreadable}, "显示状态、更换 token、语言 / Language、退出"},
@@ -46,6 +46,25 @@ func TestMenuItemsEnglish(t *testing.T) {
 	want := "Install service、Show status、Run in foreground、Change token、语言 / Language、Quit"
 	if got != want {
 		t.Fatalf("en menu:\n got %s\nwant %s", got, want)
+	}
+}
+
+// 升级服务的说明：服务用的是别的程序文件时说“换成本程序”，否则说从 GitHub 下载。
+func TestMenuUpgradeNote(t *testing.T) {
+	agent.SetLang("zh")
+	note := func(s menuState) string {
+		for _, it := range menuItems(s) {
+			if it.act == actUpgrade {
+				return it.note
+			}
+		}
+		return ""
+	}
+	if n := note(menuState{admin: true, installed: true, running: true}); !strings.Contains(n, "GitHub") {
+		t.Errorf("服务就是本程序时: %q", n)
+	}
+	if n := note(menuState{admin: true, installed: true, running: true, other: true}); !strings.Contains(n, "换成本程序") {
+		t.Errorf("服务用的是别的程序时: %q", n)
 	}
 }
 

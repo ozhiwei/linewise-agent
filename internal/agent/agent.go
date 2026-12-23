@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"linewise/internal/version"
 	"linewise/internal/wire"
 )
 
@@ -34,7 +35,7 @@ type Config struct {
 	Server string // 中心地址，如 https://linewise.example.com
 	Token  string
 	Spool  string              // 本地缓冲目录
-	Ping   map[string]PingFunc // 各探测方式（wire.ICMP、wire.TCP）怎么测一轮
+	Ping   map[string]PingFunc // 各探测方式（wire.ICMP、wire.TCP）怎么测一轮；TCP 的 hosts 是 probe.TCPAddr 拼的"目标:端口"
 	Trace  TraceFunc           // 线路追踪（trace.go）；nil = 不追踪
 	// TraceEvery 是线路追踪的间隔，0 = wire.TraceEvery
 	TraceEvery time.Duration
@@ -48,6 +49,9 @@ type agent struct {
 	mu         sync.Mutex
 	wg         sync.WaitGroup
 	probes     []wire.Probe
+	ports      []int              // 中心下发的 TCP 端口列表（空 = wire.DefaultTCPPorts）
+	choices    map[string]*choice // host → 当前用的方式（method.go）
+	methodCh   chan struct{}      // 目标或端口列表变了，叫 methodLoop 马上看一次
 	cadence    wire.Cadence
 	refreshing bool
 	st         Status
@@ -68,6 +72,8 @@ func newAgent(c Config, client *http.Client) (*agent, error) {
 		client:    client,
 		kick:      make(chan struct{}, 1),
 		cadenceCh: make(chan struct{}, 1),
+		methodCh:  make(chan struct{}, 1),
+		choices:   map[string]*choice{},
 		cadence:   wire.DefaultCadence,
 		mine:      map[string]int64{},
 		st:        Status{Started: time.Now(), Cadence: wire.DefaultCadence},
@@ -101,6 +107,11 @@ func (a *agent) run(ctx context.Context) error {
 			a.traceLoop(ctx)
 		}()
 	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.methodLoop(ctx)
+	}()
 	nowFn := a.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -167,6 +178,7 @@ func (a *agent) req(ctx context.Context, method, path string, body io.Reader) (*
 	}
 	r.Header.Set("Authorization", "Bearer "+a.Token)
 	r.Header.Set("Accept-Language", Lang())
+	r.Header.Set(wire.VersionHeader, version.Version)
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Content-Encoding", "gzip")
@@ -243,6 +255,7 @@ func (a *agent) refreshTargets(ctx context.Context) {
 		return
 	}
 	a.setTargets(tr.Cadence, tr.Targets)
+	a.setPorts(tr.Ports)
 	writeAtomic(filepath.Join(a.Spool, "targets.json"), b)
 }
 
@@ -253,14 +266,19 @@ func (a *agent) loadCachedTargets() {
 	}
 	if tr, err := parseTargetsResp(b); err == nil {
 		a.setTargets(tr.Cadence, tr.Targets)
+		a.setPorts(tr.Ports)
 	}
 }
 
-// setTargets 换测量节奏和目标列表，并更新状态里各探测方式的目标数（只算这个探测点会测的方式）。
+// setTargets 换测量节奏和目标列表，并更新状态里各探测方式（清单里写的 icmp / tcp / auto）的目标数；
+// 不认识的方式不测也不计数。
 func (a *agent) setTargets(c wire.Cadence, ps []wire.Probe) {
 	n := map[string]int{}
 	for kind := range a.Ping {
 		n[kind] = 0
+	}
+	if _, ok := n[wire.TCP]; ok {
+		n[wire.Auto] = 0
 	}
 	for _, p := range ps {
 		if _, ok := n[p.Kind]; ok {
@@ -271,11 +289,27 @@ func (a *agent) setTargets(c wire.Cadence, ps []wire.Probe) {
 	changed := a.cadence != c
 	a.cadence, a.probes, a.st.Cadence, a.st.Targets = c, ps, c, n
 	a.mu.Unlock()
-	if changed && a.cadenceCh != nil {
-		select {
-		case a.cadenceCh <- struct{}{}:
-		default:
-		}
+	if changed {
+		poke(a.cadenceCh)
+	}
+	poke(a.methodCh)
+}
+
+// setPorts 换 TCP 端口列表（空 = 默认）；端口列表变了的目标由 methodLoop 重选。
+func (a *agent) setPorts(ps []int) {
+	a.mu.Lock()
+	a.ports = ps
+	a.mu.Unlock()
+	poke(a.methodCh)
+}
+
+func poke(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
@@ -291,27 +325,28 @@ func (a *agent) currentCadence() wire.Cadence {
 	return a.cadence
 }
 
+// round 测一轮方式 kind（wire.ICMP 或 wire.TCP）的目标：清单里写这种方式的，加上当前选了这种方式的 auto 目标（method.go）。
 func (a *agent) round(ctx context.Context, kind string, start time.Time, c wire.Cadence) {
-	var hosts []string
-	for _, p := range a.current() {
-		if p.Kind == kind {
-			hosts = append(hosts, p.Host)
-		}
-	}
-	if len(hosts) == 0 {
+	items := a.plan(kind)
+	if len(items) == 0 {
 		return
+	}
+	hosts := make([]string, len(items))
+	for i, it := range items {
+		hosts[i] = it.addr
 	}
 	res := a.Ping[kind](ctx, hosts, start, c)
 	if ctx.Err() != nil {
 		return
 	}
 	rs := make([]wire.Round, 0, len(res))
-	for _, h := range hosts {
-		r, ok := res[h]
+	for _, it := range items {
+		h := it.host
+		r, ok := res[it.addr]
 		if !ok {
 			continue
 		}
-		rs = append(rs, wire.Round{Kind: kind, Host: h, TS: start.Unix(), Step: c.Step, Interval: c.Interval, RTT: r})
+		rs = append(rs, wire.Round{Kind: kind, Host: h, TS: start.Unix(), Step: c.Step, Interval: c.Interval, RTT: r, Port: it.port})
 		lost, unsent := 0, 0
 		for _, v := range r {
 			if v == wire.RTTUnsent {

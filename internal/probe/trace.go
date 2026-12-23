@@ -12,8 +12,10 @@ import (
 
 // 线路追踪（任务 04）：每跳发 2 个包，两个都没回就记这一跳未知。
 // 第一遍 TTL 从 1 往上每隔 gap 发一个，收到目标的回应后不再发更远的跳；第二遍只补发到目标那一跳（没到达目标时补到最后有回应的那跳）。
-// 发包走系统的 ping 方式（ADR-0006），和丢包探测各用各的 socket / 句柄，每次追踪新开一个。
+// 发包走系统的 ping 方式（ADR-0006），和丢包探测各用各的 socket / 句柄，每次追踪按目标的协议新开一个；IPv6 用 hop limit 代替 TTL。
 const MaxTTL = 30
+
+const defaultGap = 50 * time.Millisecond // 第一遍相邻两跳的发包间隔
 
 // hopConn 是一次追踪用的发包通道（各平台实现：trace_linux.go、trace_windows.go）。
 type hopConn interface {
@@ -30,18 +32,19 @@ type hopReply struct {
 }
 
 type Tracer struct {
-	open func() (hopConn, error)
-	gap  time.Duration // 第一遍相邻两跳的发包间隔
-	wait time.Duration // 发完后最多等多久回应
+	open func(v6 bool) (hopConn, error) // v6 = 给 IPv6 目标用
+	gap  time.Duration                  // 第一遍相邻两跳的发包间隔
+	wait time.Duration                  // 发完后最多等多久回应
 }
 
-func newTracer(open func() (hopConn, error)) (*Tracer, error) {
-	c, err := open()
+// newTracer 启动时只试开 IPv4 的：本机没有 IPv6 时照样能追踪 IPv4 目标，IPv6 目标追踪时再报错。
+func newTracer(open func(v6 bool) (hopConn, error)) (*Tracer, error) {
+	c, err := open(false)
 	if err != nil {
 		return nil, err
 	}
 	c.close()
-	return &Tracer{open: open, gap: 50 * time.Millisecond, wait: Timeout}, nil
+	return &Tracer{open: open, gap: defaultGap, wait: Timeout}, nil
 }
 
 type sent struct {
@@ -61,7 +64,7 @@ func (t *Tracer) Trace(ctx context.Context, host string) (wire.Route, error) {
 	if err != nil {
 		return wire.Route{}, err
 	}
-	c, err := t.open()
+	c, err := t.open(ip.Is6())
 	if err != nil {
 		return wire.Route{}, err
 	}

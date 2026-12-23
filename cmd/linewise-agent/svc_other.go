@@ -50,11 +50,22 @@ func installService() error {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return errors.New(agent.Tr("这台机器没有 systemd（找不到 systemctl），装不了服务；可以选“直接运行”", `systemd not found (no systemctl); cannot install service — use "Run in foreground" instead`))
 	}
-	exe, err := os.Executable()
+	entry, err := prepareEntry()
 	if err != nil {
 		return err
 	}
-	desc := agent.Tr("Linewise 探测点（配置、缓冲、日志在 "+dataDir()+"）", "Linewise Agent (config, spool, logs in "+dataDir()+")")
+	if err := registerService(entry, dataDir()); err != nil {
+		return err
+	}
+	if err := systemctl("enable", "--now", "linewise"); err != nil {
+		return fmt.Errorf("%s: %w", agent.Tr("服务装好了但启动失败", "service installed but failed to start"), err)
+	}
+	return nil
+}
+
+// registerService 让服务运行 exe（固定入口软链），data 是写进服务说明的数据目录。
+func registerService(exe, data string) error {
+	desc := agent.Tr("Linewise 探测点（配置、缓冲、日志在 "+data+"）", "Linewise Agent (config, spool, logs in "+data+")")
 	unit := fmt.Sprintf(`[Unit]
 Description=%s
 Wants=network-online.target
@@ -71,13 +82,21 @@ WantedBy=multi-user.target
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return fmt.Errorf("%s: %w", agent.Tr("写服务文件失败", "failed to write unit file"), err)
 	}
-	if err := systemctl("daemon-reload"); err != nil {
-		return err
+	return systemctl("daemon-reload")
+}
+
+// serviceProgram 是服务登记的程序路径（服务文件里 ExecStart 的程序）。
+func serviceProgram() (string, error) {
+	b, err := os.ReadFile(unitPath)
+	if err != nil {
+		return "", err
 	}
-	if err := systemctl("enable", "--now", "linewise"); err != nil {
-		return fmt.Errorf("%s: %w", agent.Tr("服务装好了但启动失败", "service installed but failed to start"), err)
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "ExecStart="); ok {
+			return strings.TrimSuffix(strings.TrimSpace(v), " service"), nil
+		}
 	}
-	return nil
+	return "", fmt.Errorf("%s: %s", agent.Tr("服务文件里没有 ExecStart", "no ExecStart in unit file"), unitPath)
 }
 
 func uninstallService() error {
