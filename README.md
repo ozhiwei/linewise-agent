@@ -1,24 +1,66 @@
 # linewise-agent
 
-The Linewise probing agent: runs on an always-on PC, NAS, or router at home, continuously measures packet loss and latency to VPS provider test IPs, and reports results to the Linewise server so you can see which VPS is most stable from your own ISP. This repository contains the complete agent source code; the server (ingestion, storage, stats UI) lives in a separate repo.
+English | [简体中文](README.zh-CN.md)
 
-The agent only sends ICMP ping and TCP:80 probes to addresses in the target list from the server and reports measurements only to that server. Hop IPs from route traces are queried via DNS against Team Cymru to resolve carrier ASNs.
+The probing agent for Linewise, for anyone asking "which VPS is most stable from my home connection?"
 
-Build from source: `go build ./cmd/linewise-agent`
+Run it on an always-on PC, NAS, or router. It continuously measures packet loss and latency to VPS providers, and you see the rankings on a web page.
 
-Claim a token, download binaries, and view install steps: <https://linewise.zhiwei.show/>
+## Quick start
 
-License: MIT, see [LICENSE](LICENSE).
+1. Open <https://linewise.zhiwei.show/> and claim a token. No sign-up; the token is shown only once.
+2. Download the binary for your system from [Releases](https://github.com/ozhiwei/linewise-agent/releases).
+3. Run it, replacing `<token>` with your token.
+4. After a few minutes, open the private page you were given to see your rankings.
 
----
+**Linux** (binary saved as `/opt/linewise/linewise-agent`):
 
-Linewise 的探测点程序：跑在你家里常开的电脑、NAS 或软路由上，持续测量到各 VPS 商家测试 IP 的丢包和延迟，
-上报到 Linewise 中心，帮你挑出你这条线路上最稳的 VPS。这里是探测点的全部源码；中心（收数据、出统计页）不在这个仓库。
+```sh
+sudo chmod +x /opt/linewise/linewise-agent
+sudo /opt/linewise/linewise-agent run -token <token>
+```
 
-程序只对中心发来的目标清单发 ping 和 TCP:80 连接，测量结果只上报到中心；线路追踪的逐跳 IP 会经 DNS 向 Team Cymru 查询所属运营商（AS 号）。
+**Windows** (in an administrator terminal, from the folder with the binary):
 
-自己编译：`go build ./cmd/linewise-agent`
+```powershell
+.\linewise-agent-<version>-windows-amd64.exe run -token <token>
+```
 
-领取、下载和安装步骤见演示首页：<https://linewise.zhiwei.show/>
+The claim page shows the full commands with your token and the version filled in.
 
-许可：MIT，见 [LICENSE](LICENSE)。
+## Commands
+
+| Command | What it does |
+|---|---|
+| `run` | Run in the current window |
+| `install` | Install as a background service that starts on boot |
+| `status` | Show the running status |
+| `upgrade` | Upgrade to the latest version |
+| `uninstall` | Remove the background service |
+
+Run it without a command to open the interactive menu.
+
+## What it connects to
+
+| Destination | Purpose |
+|---|---|
+| Addresses in your target list | Measure with ping or TCP connections, and trace routes. The server sets the TCP ports; the defaults are 80 and 443 |
+| Linewise server | Fetch the target list; report measurements and routes |
+| Team Cymru (over DNS) | Look up which network each route hop belongs to |
+| GitHub | Check for and download new versions, only when you upgrade |
+
+Measurements are reported only to the Linewise server.
+
+## Build from source
+
+Requires Go 1.25 or later:
+
+```sh
+go build ./cmd/linewise-agent
+```
+
+This repository holds the complete agent source. The server, which collects data and serves the web pages, is not included.
+
+## License
+
+[MIT](LICENSE)
